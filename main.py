@@ -1,4 +1,5 @@
 import base64
+import io
 import json
 import os
 import time
@@ -7,6 +8,13 @@ import fitz  # PyMuPDF
 from fastapi import FastAPI, Request
 from fastapi.responses import StreamingResponse, JSONResponse
 import httpx
+
+try:
+    import openpyxl
+    HAS_OPENPYXL = True
+except ImportError:
+    HAS_OPENPYXL = False
+    print("[Warning] openpyxl이 설치되지 않았습니다. requirements.txt에 openpyxl을 추가하세요.", flush=True)
 
 app = FastAPI()
 
@@ -34,6 +42,55 @@ def convert_pdf_base64_to_images(b64_str):
         return images
     except Exception as e:
         print(f"[Error] PDF convert failed: {e}", flush=True)
+        return None
+
+
+def convert_xlsx_base64_to_text(b64_str, filename="excel.xlsx", max_rows_per_sheet=500):
+    if not HAS_OPENPYXL:
+        return None
+    try:
+        xlsx_bytes = base64.b64decode(b64_str.strip())
+        wb = openpyxl.load_workbook(io.BytesIO(xlsx_bytes), data_only=True, read_only=True)
+        sections = []
+        try:
+            for sheet_name in wb.sheetnames:
+                ws = wb[sheet_name]
+                rows_text = []
+                for idx, row in enumerate(ws.iter_rows(values_only=True), start=1):
+                    if idx > max_rows_per_sheet:
+                        rows_text.append(f"... (시트당 최대 {max_rows_per_sheet}행까지만 추출됨)")
+                        break
+                    cleaned = [("" if v is None else str(v).replace("\n", " ").strip()) for v in row]
+                    while cleaned and cleaned[-1] == "":
+                        cleaned.pop()
+                    if any(cleaned):
+                        rows_text.append(f"Row {idx}: " + " | ".join(cleaned))
+                if rows_text:
+                    sections.append(f"[시트: {sheet_name}]\n" + "\n".join(rows_text))
+        finally:
+            wb.close()
+
+        body = "\n\n".join(sections) if sections else "(데이터가 없는 빈 시트)"
+        print(f"[Magic Hook] 엑셀(.xlsx) '{filename}' 텍스트 변환 완료 ({len(sections)}개 시트)", flush=True)
+        return f"[첨부 엑셀 파일: {filename}]\n{body}"
+    except Exception as e:
+        print(f"[Error] XLSX convert failed ({filename}): {e}", flush=True)
+        return None
+
+
+def convert_csv_base64_to_text(b64_str, filename="data.csv"):
+    try:
+        raw_bytes = base64.b64decode(b64_str.strip())
+        for enc in ("utf-8-sig", "utf-8", "cp949", "euc-kr"):
+            try:
+                text = raw_bytes.decode(enc)
+                print(f"[Magic Hook] 텍스트/CSV '{filename}' 변환 완료 ({enc})", flush=True)
+                return f"[첨부 파일: {filename}]\n{text}"
+            except UnicodeDecodeError:
+                continue
+        return f"[첨부 파일: {filename}]\n{raw_bytes.decode('utf-8', errors='replace')}"
+    except Exception as e:
+        print(f"[Error] CSV/Text convert failed ({filename}): {e}", flush=True)
         return None
 
 
@@ -89,6 +146,8 @@ async def chat_completions(request: Request):
 
                 elif p_type in ["file", "input_file", "document", "image_url", "image"]:
                     raw_url = ""
+                    filename = part.get("filename", "") or ""
+
                     if p_type in ["image_url", "image"]:
                         img_obj = part.get("image_url")
                         if isinstance(img_obj, dict):
@@ -99,11 +158,14 @@ async def chat_completions(request: Request):
                             raw_url = part.get("url", "")
                     elif p_type == "file":
                         file_obj = part.get("file", {})
+                        filename = file_obj.get("filename", "") or filename
                         raw_url = file_obj.get("file_data", "") or file_obj.get("url", "")
                     elif p_type == "input_file":
+                        filename = part.get("filename", "") or filename
                         raw_url = part.get("file_data", "") or part.get("file_url", "")
                     elif p_type == "document":
                         src = part.get("source", {})
+                        filename = part.get("title", "") or filename
                         if src.get("data"):
                             raw_url = f"data:{src.get('media_type', 'application/pdf')};base64,{src['data']}"
 
@@ -126,8 +188,10 @@ async def chat_completions(request: Request):
                         header, b64_data = "", raw_url
 
                     b64_data = b64_data.strip()
+                    fname_lower = filename.lower()
 
-                    if "application/pdf" in header or b64_data.startswith("JVBERi"):
+                    # 1) PDF -> 고화질 이미지 변환
+                    if "application/pdf" in header or b64_data.startswith("JVBERi") or fname_lower.endswith(".pdf"):
                         print(f"[Magic Hook] 도면 PDF 감지 (type={p_type}) -> 고화질 이미지 변환 실행!", flush=True)
                         captured_images = convert_pdf_base64_to_images(b64_data)
                         if captured_images:
@@ -138,12 +202,50 @@ async def chat_completions(request: Request):
                                 })
                             continue
 
+                    # 2) 엑셀(.xlsx / .xlsm) -> 텍스트 표 변환
+                    is_xlsx_mime = "spreadsheetml" in header or fname_lower.endswith((".xlsx", ".xlsm"))
+                    is_xlsx_zip = (
+                        b64_data.startswith("UEsDB")
+                        and "wordprocessingml" not in header
+                        and "presentationml" not in header
+                        and not fname_lower.endswith((".docx", ".pptx", ".zip"))
+                    )
+                    if is_xlsx_mime or is_xlsx_zip:
+                        print(f"[Magic Hook] 엑셀 파일 감지 (type={p_type}, file={filename}) -> 텍스트 변환 실행!", flush=True)
+                        xlsx_text = convert_xlsx_base64_to_text(b64_data, filename or "excel.xlsx")
+                        if xlsx_text:
+                            anthropic_content.append({"type": "text", "text": xlsx_text})
+                            continue
+                        elif is_xlsx_mime:
+                            anthropic_content.append({
+                                "type": "text",
+                                "text": f"[시스템 알림] 첨부된 엑셀 파일({filename or 'excel.xlsx'})을 읽지 못했습니다. (서버 openpyxl 설치 또는 파일 암호화 여부 확인 필요)"
+                            })
+                            continue
+
+                    # 3) CSV / 일반 텍스트 파일 -> 텍스트 변환
+                    if "text/csv" in header or "text/plain" in header or fname_lower.endswith((".csv", ".txt", ".tsv")):
+                        csv_text = convert_csv_base64_to_text(b64_data, filename or "data.csv")
+                        if csv_text:
+                            anthropic_content.append({"type": "text", "text": csv_text})
+                            continue
+
+                    # 4) 실제 이미지 파일인지 시그니처 검증 후 전달 (비이미지 바이너리 400 에러 방지)
+                    is_valid_image = "image/" in header or b64_data.startswith(("/9j/", "iVBOR", "R0lGOD", "UklGR"))
+                    if not is_valid_image:
+                        print(f"[Warning] 미지원 파일 형식 건너뜀 (file={filename}, header={header})", flush=True)
+                        anthropic_content.append({
+                            "type": "text",
+                            "text": f"[시스템 알림] 첨부파일 '{filename or 'unknown'}' 형식은 프록시에서 직접 지원되지 않습니다. (.xlsx, .csv, .pdf, 이미지 권장)"
+                        })
+                        continue
+
                     media_type = "image/png"
-                    if "jpeg" in header or "jpg" in header:
+                    if "jpeg" in header or "jpg" in header or b64_data.startswith("/9j/"):
                         media_type = "image/jpeg"
-                    elif "webp" in header:
+                    elif "webp" in header or b64_data.startswith("UklGR"):
                         media_type = "image/webp"
-                    elif "gif" in header:
+                    elif "gif" in header or b64_data.startswith("R0lGOD"):
                         media_type = "image/gif"
 
                     anthropic_content.append({
