@@ -3,11 +3,14 @@ import base64
 import io
 import json
 import os
+import re
 import time
 from html.parser import HTMLParser
+from urllib.parse import parse_qs, quote
 import fitz
 import httpx
 from fastapi import FastAPI, Request
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse
 
 try:
@@ -20,7 +23,23 @@ try:
 except ImportError:
     xlrd = None
 
+try:
+    from pptx import Presentation
+    from pptx.dml.color import RGBColor
+    from pptx.enum.shapes import MSO_SHAPE
+    from pptx.enum.text import MSO_ANCHOR, PP_ALIGN
+    from pptx.util import Inches, Pt
+    HAS_PPTX = True
+except ImportError:
+    HAS_PPTX = False
+
 app = FastAPI()
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
 
 ANTHROPIC_API_KEY = os.environ.get("ANTHROPIC_API_KEY", "").strip()
 CLAUDE_EFFORT = os.environ.get("CLAUDE_EFFORT", "low").strip().lower()
@@ -63,6 +82,248 @@ class SimpleHTMLTableParser(HTMLParser):
             self._row = None
 
 
+# ==========================================
+# 1. 서버 직접 PPTX 생성 엔진 (python-pptx)
+# ==========================================
+def hex_to_rgb(hex_str, default="1F4E79"):
+    cleaned = re.sub(r"[^0-9A-Fa-f]", "", str(hex_str or ""))
+    if len(cleaned) != 6:
+        cleaned = default
+    return RGBColor(int(cleaned[0:2], 16), int(cleaned[2:4], 16), int(cleaned[4:6], 16))
+
+
+def set_run_font(run, size_pt, bold=False, color=RGBColor(30, 41, 59), font_name="맑은 고딕"):
+    run.font.name = font_name
+    run.font.size = Pt(size_pt)
+    run.font.bold = bold
+    run.font.color.rgb = color
+
+
+def add_slide_header(slide, title_text, page_num, theme_rgb):
+    bar = slide.shapes.add_shape(MSO_SHAPE.RECTANGLE, Inches(0), Inches(0), Inches(13.333), Inches(0.12))
+    bar.fill.solid()
+    bar.fill.fore_color.rgb = theme_rgb
+    bar.line.fill.background()
+
+    tbox = slide.shapes.add_textbox(Inches(0.6), Inches(0.32), Inches(11.3), Inches(0.65))
+    tf = tbox.text_frame
+    tf.word_wrap = True
+    p = tf.paragraphs[0]
+    run = p.add_run()
+    run.text = str(title_text or "")
+    set_run_font(run, 24, bold=True, color=theme_rgb)
+
+    line = slide.shapes.add_shape(MSO_SHAPE.RECTANGLE, Inches(0.6), Inches(1.02), Inches(12.133), Inches(0.02))
+    line.fill.solid()
+    line.fill.fore_color.rgb = RGBColor(203, 213, 225)
+    line.line.fill.background()
+
+    fbox = slide.shapes.add_textbox(Inches(0.6), Inches(7.05), Inches(12.133), Inches(0.3))
+    fp = fbox.text_frame.paragraphs[0]
+    fp.alignment = PP_ALIGN.RIGHT
+    frun = fp.add_run()
+    frun.text = f"{page_num}"
+    set_run_font(frun, 10, color=RGBColor(148, 163, 184))
+
+
+def add_bullets_box(slide, bullets, left, top, width, height, font_size=15):
+    box = slide.shapes.add_textbox(left, top, width, height)
+    tf = box.text_frame
+    tf.word_wrap = True
+    for i, item in enumerate(bullets):
+        p = tf.paragraphs[0] if i == 0 else tf.add_paragraph()
+        p.space_after = Pt(10)
+        run = p.add_run()
+        txt = str(item or "").strip()
+        run.text = txt if txt.startswith(("•", "-", "▪", "▶")) else f"•  {txt}"
+        set_run_font(run, font_size, color=RGBColor(30, 41, 59))
+
+
+def build_pptx_bytes(spec):
+    prs = Presentation()
+    prs.slide_width = Inches(13.333)
+    prs.slide_height = Inches(7.5)
+    blank_layout = prs.slide_layouts[6]
+
+    theme_rgb = hex_to_rgb(spec.get("theme_color"), "1F4E79")
+    slides_spec = spec.get("slides") or []
+    if not slides_spec:
+        slides_spec = [{"layout": "title", "title": spec.get("title", "프레젠테이션"), "subtitle": ""}]
+
+    for idx, s in enumerate(slides_spec, start=1):
+        slide = prs.slides.add_slide(blank_layout)
+        layout = str(s.get("layout", "")).lower().strip()
+        title = s.get("title", "")
+        subtitle = s.get("subtitle", "")
+        bullets = s.get("bullets") or s.get("items") or s.get("content") or []
+        if isinstance(bullets, str):
+            bullets = [line for line in bullets.splitlines() if line.strip()]
+        headers = s.get("headers") or []
+        rows = s.get("rows") or []
+        left_bullets = s.get("left_bullets") or []
+        right_bullets = s.get("right_bullets") or []
+
+        if not layout:
+            if idx == 1 and not bullets and not rows and not left_bullets:
+                layout = "title"
+            elif headers or rows:
+                layout = "table"
+            elif left_bullets or right_bullets:
+                layout = "two_column"
+            else:
+                layout = "bullets"
+
+        if layout == "title":
+            bg = slide.shapes.add_shape(MSO_SHAPE.RECTANGLE, Inches(0), Inches(0), Inches(13.333), Inches(7.5))
+            bg.fill.solid()
+            bg.fill.fore_color.rgb = theme_rgb
+            bg.line.fill.background()
+
+            accent = slide.shapes.add_shape(MSO_SHAPE.RECTANGLE, Inches(0.9), Inches(2.3), Inches(0.14), Inches(2.4))
+            accent.fill.solid()
+            accent.fill.fore_color.rgb = RGBColor(96, 165, 250)
+            accent.line.fill.background()
+
+            tbox = slide.shapes.add_textbox(Inches(1.3), Inches(2.25), Inches(11.0), Inches(1.6))
+            tf = tbox.text_frame
+            tf.word_wrap = True
+            p = tf.paragraphs[0]
+            r = p.add_run()
+            r.text = str(title or "제목 없음")
+            set_run_font(r, 38, bold=True, color=RGBColor(255, 255, 255))
+
+            if subtitle:
+                sbox = slide.shapes.add_textbox(Inches(1.3), Inches(4.0), Inches(11.0), Inches(1.2))
+                stf = sbox.text_frame
+                stf.word_wrap = True
+                sp = stf.paragraphs[0]
+                sr = sp.add_run()
+                sr.text = str(subtitle)
+                set_run_font(sr, 18, color=RGBColor(219, 234, 254))
+
+        elif layout == "table" and (headers or rows):
+            add_slide_header(slide, title, idx, theme_rgb)
+            top_y = Inches(1.3)
+            if bullets:
+                add_bullets_box(slide, bullets[:3], Inches(0.6), Inches(1.2), Inches(12.133), Inches(1.0), font_size=13)
+                top_y = Inches(2.25)
+
+            col_count = len(headers) if headers else max((len(r) for r in rows), default=1)
+            all_table_rows = ([headers] if headers else []) + rows
+            max_display_rows = min(len(all_table_rows), 16)
+            all_table_rows = all_table_rows[:max_display_rows]
+
+            if col_count > 0 and max_display_rows > 0:
+                avail_h = Inches(6.85) - top_y
+                row_h = min(Inches(0.48), avail_h / max_display_rows)
+                table_shape = slide.shapes.add_table(
+                    max_display_rows, col_count, Inches(0.6), top_y, Inches(12.133), row_h * max_display_rows
+                )
+                tbl = table_shape.table
+                f_size = 12 if max_display_rows <= 10 else 10
+
+                for r_i, row_vals in enumerate(all_table_rows):
+                    is_hdr = bool(headers) and r_i == 0
+                    for c_i in range(col_count):
+                        cell = tbl.cell(r_i, c_i)
+                        cell.vertical_anchor = MSO_ANCHOR.MIDDLE
+                        val = row_vals[c_i] if c_i < len(row_vals) else ""
+                        cell.text = ""
+                        cp = cell.text_frame.paragraphs[0]
+                        cp.alignment = PP_ALIGN.CENTER if is_hdr else PP_ALIGN.LEFT
+                        cr = cp.add_run()
+                        cr.text = str(val if val is not None else "")
+                        if is_hdr:
+                            cell.fill.solid()
+                            cell.fill.fore_color.rgb = theme_rgb
+                            set_run_font(cr, f_size, bold=True, color=RGBColor(255, 255, 255))
+                        else:
+                            cell.fill.solid()
+                            cell.fill.fore_color.rgb = RGBColor(248, 250, 252) if r_i % 2 == 1 else RGBColor(255, 255, 255)
+                            set_run_font(cr, f_size, color=RGBColor(30, 41, 59))
+
+        elif layout == "two_column":
+            add_slide_header(slide, title, idx, theme_rgb)
+            for c_title, c_bullets, x_pos in [
+                (s.get("left_title", ""), left_bullets, Inches(0.6)),
+                (s.get("right_title", ""), right_bullets, Inches(6.85)),
+            ]:
+                card = slide.shapes.add_shape(MSO_SHAPE.ROUNDED_RECTANGLE, x_pos, Inches(1.3), Inches(5.88), Inches(5.5))
+                card.fill.solid()
+                card.fill.fore_color.rgb = RGBColor(248, 250, 252)
+                card.line.color.rgb = RGBColor(203, 213, 225)
+
+                if c_title:
+                    ct = slide.shapes.add_textbox(x_pos + Inches(0.25), Inches(1.48), Inches(5.38), Inches(0.45))
+                    cp = ct.text_frame.paragraphs[0]
+                    cr = cp.add_run()
+                    cr.text = str(c_title)
+                    set_run_font(cr, 17, bold=True, color=theme_rgb)
+
+                if isinstance(c_bullets, str):
+                    c_bullets = [x for x in c_bullets.splitlines() if x.strip()]
+                add_bullets_box(
+                    slide, c_bullets, x_pos + Inches(0.25), Inches(2.05), Inches(5.38), Inches(4.5), font_size=14
+                )
+
+        else:
+            add_slide_header(slide, title, idx, theme_rgb)
+            if bullets:
+                add_bullets_box(slide, bullets, Inches(0.7), Inches(1.3), Inches(11.9), Inches(5.5), font_size=16)
+
+        if s.get("notes"):
+            slide.notes_slide.notes_text_frame.text = str(s["notes"])
+
+    buf = io.BytesIO()
+    prs.save(buf)
+    buf.seek(0)
+    return buf
+
+
+@app.post("/generate-pptx")
+async def generate_pptx(request: Request):
+    if not HAS_PPTX:
+        return JSONResponse(
+            status_code=500,
+            content={"error": "python-pptx가 설치되지 않았습니다. requirements.txt에 python-pptx를 추가하세요."},
+        )
+    try:
+        raw_body = await request.body()
+        ctype = request.headers.get("content-type", "").lower()
+        if "application/json" in ctype:
+            spec = json.loads(raw_body.decode("utf-8"))
+        else:
+            parsed_qs = parse_qs(raw_body.decode("utf-8"))
+            payload_str = parsed_qs.get("payload", [""])[0]
+            if not payload_str:
+                return JSONResponse(status_code=400, content={"error": "payload 데이터가 비어 있습니다."})
+            spec = json.loads(payload_str)
+
+        filename = str(spec.get("filename") or "presentation.pptx").strip()
+        if not filename.lower().endswith(".pptx"):
+            filename += ".pptx"
+        safe_ascii = re.sub(r"[^A-Za-z0-9._-]", "_", filename) or "presentation.pptx"
+        if safe_ascii == ".pptx":
+            safe_ascii = "presentation.pptx"
+
+        buf = await asyncio.to_thread(build_pptx_bytes, spec)
+        print(f"[PPTX Success] '{filename}' ({len(spec.get('slides', []))}슬라이드) 생성 완료", flush=True)
+        return StreamingResponse(
+            buf,
+            media_type="application/vnd.openxmlformats-officedocument.presentationml.presentation",
+            headers={
+                "Content-Disposition": f"attachment; filename=\"{safe_ascii}\"; filename*=UTF-8''{quote(filename)}",
+                "Cache-Control": "no-store",
+            },
+        )
+    except Exception as e:
+        print(f"[PPTX Error] {e}", flush=True)
+        return JSONResponse(status_code=400, content={"error": f"PPTX 생성 오류: {e}"})
+
+
+# ==========================================
+# 2. PDF / 엑셀 / Claude 스트리밍 프록시
+# ==========================================
 def decode_text_bytes(raw_bytes):
     for enc in ("utf-8-sig", "utf-8", "cp949", "euc-kr"):
         try:
@@ -415,7 +676,6 @@ async def chat_completions(request: Request):
                                 print(f"[Stream Error Event] {err_obj}", flush=True)
                                 yield make_chunk({"content": f"\n\n⚠️ **[AI 응답 중 오류 발생]** {err_obj.get('message', err_obj)}"})
 
-                        # 🌟 AI 중간 중단 원인 감지 안내
                         if stop_reason == "max_tokens":
                             yield make_chunk({"content": f"\n\n---\n⚠️ **[출력 한도 중단 안내]** 답변 길이가 최대치({req_max_tokens:,} 토큰)에 도달하여 중단되었습니다. **`이어서 작성해 줘`**라고 입력하시면 나머지 내용을 이어서 출력합니다."})
                         elif stop_reason == "model_context_window_exceeded":
