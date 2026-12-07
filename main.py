@@ -1,12 +1,13 @@
 import asyncio
 import base64
+import html
 import io
 import json
 import os
 import re
 import time
-from html.parser import HTMLParser
 from urllib.parse import parse_qs, quote
+
 import fitz
 import httpx
 from fastapi import FastAPI, Request
@@ -39,6 +40,7 @@ app.add_middleware(
     allow_origins=["*"],
     allow_methods=["*"],
     allow_headers=["*"],
+    expose_headers=["Content-Disposition"],
 )
 
 ANTHROPIC_API_KEY = os.environ.get("ANTHROPIC_API_KEY", "").strip()
@@ -46,132 +48,91 @@ CLAUDE_EFFORT = os.environ.get("CLAUDE_EFFORT", "low").strip().lower()
 if CLAUDE_EFFORT not in ("low", "medium", "high"):
     CLAUDE_EFFORT = "low"
 
-MAX_IMAGES_PER_REQUEST = 100       # Anthropic 단일 요청 이미지 상한
-MAX_PAYLOAD_MB = 30.0              # Anthropic 단일 요청 JSON 용량 안전 상한 (32MB 미만)
-
+MAX_IMAGES_PER_REQUEST = 100
+MAX_PAYLOAD_MB = 30.0
 http_client = httpx.AsyncClient(
     timeout=httpx.Timeout(120.0, read=120.0),
     limits=httpx.Limits(max_keepalive_connections=20, max_connections=50),
 )
 
 
-class SimpleHTMLTableParser(HTMLParser):
-    def __init__(self):
-        super().__init__()
-        self.rows, self._row, self._cell = [], None, None
-
-    def handle_starttag(self, tag, attrs):
-        t = tag.lower()
-        if t == "tr":
-            self._row = []
-        elif t in ("td", "th") and self._row is not None:
-            self._cell = []
-
-    def handle_data(self, data):
-        if self._cell is not None:
-            self._cell.append(data)
-
-    def handle_endtag(self, tag):
-        t = tag.lower()
-        if t in ("td", "th") and self._cell is not None and self._row is not None:
-            self._row.append("".join(self._cell).replace("\n", " ").replace("\r", " ").strip())
-            self._cell = None
-        elif t == "tr" and self._row is not None:
-            if any(self._row):
-                self.rows.append(self._row)
-            self._row = None
-
-
 # ==========================================
 # 1. 서버 직접 PPTX 생성 엔진 (python-pptx)
 # ==========================================
 def hex_to_rgb(hex_str, default="1F4E79"):
-    cleaned = re.sub(r"[^0-9A-Fa-f]", "", str(hex_str or ""))
-    if len(cleaned) != 6:
-        cleaned = default
-    return RGBColor(int(cleaned[0:2], 16), int(cleaned[2:4], 16), int(cleaned[4:6], 16))
+    c = re.sub(r"[^0-9A-Fa-f]", "", str(hex_str or ""))
+    c = c if len(c) == 6 else default
+    return RGBColor(int(c[0:2], 16), int(c[2:4], 16), int(c[4:6], 16))
 
 
-def set_run_font(run, size_pt, bold=False, color=RGBColor(30, 41, 59), font_name="맑은 고딕"):
-    run.font.name = font_name
-    run.font.size = Pt(size_pt)
+def set_run(run, text, size=15, bold=False, color=RGBColor(30, 41, 59)):
+    run.text = str(text or "")
+    run.font.name = "맑은 고딕"
+    run.font.size = Pt(size)
     run.font.bold = bold
     run.font.color.rgb = color
 
 
-def add_slide_header(slide, title_text, page_num, theme_rgb):
+def add_text(slide, text, left, top, width, height, size=15, bold=False, color=RGBColor(30, 41, 59), align=PP_ALIGN.LEFT):
+    tf = slide.shapes.add_textbox(left, top, width, height).text_frame
+    tf.word_wrap = True
+    p = tf.paragraphs[0]
+    p.alignment = align
+    set_run(p.add_run(), text, size, bold, color)
+
+
+def add_bullets_box(slide, bullets, left, top, width, height, font_size=15):
+    if isinstance(bullets, str):
+        bullets = [x for x in bullets.splitlines() if x.strip()]
+    tf = slide.shapes.add_textbox(left, top, width, height).text_frame
+    tf.word_wrap = True
+    for i, item in enumerate(bullets or []):
+        p = tf.paragraphs[0] if i == 0 else tf.add_paragraph()
+        p.space_after = Pt(10)
+        if isinstance(item, dict):
+            item = item.get("text") or item.get("title") or json.dumps(item, ensure_ascii=False)
+        txt = str(item or "").strip()
+        set_run(p.add_run(), txt if txt.startswith(("•", "-", "▪", "▶")) else f"•  {txt}", font_size)
+
+
+def add_slide_header(slide, title, page_num, theme_rgb):
     bar = slide.shapes.add_shape(MSO_SHAPE.RECTANGLE, Inches(0), Inches(0), Inches(13.333), Inches(0.12))
     bar.fill.solid()
     bar.fill.fore_color.rgb = theme_rgb
     bar.line.fill.background()
 
-    tbox = slide.shapes.add_textbox(Inches(0.6), Inches(0.32), Inches(11.3), Inches(0.65))
-    tf = tbox.text_frame
-    tf.word_wrap = True
-    p = tf.paragraphs[0]
-    run = p.add_run()
-    run.text = str(title_text or "")
-    set_run_font(run, 24, bold=True, color=theme_rgb)
+    add_text(slide, title, Inches(0.6), Inches(0.32), Inches(11.3), Inches(0.65), 24, True, theme_rgb)
 
     line = slide.shapes.add_shape(MSO_SHAPE.RECTANGLE, Inches(0.6), Inches(1.02), Inches(12.133), Inches(0.02))
     line.fill.solid()
     line.fill.fore_color.rgb = RGBColor(203, 213, 225)
     line.line.fill.background()
 
-    fbox = slide.shapes.add_textbox(Inches(0.6), Inches(7.05), Inches(12.133), Inches(0.3))
-    fp = fbox.text_frame.paragraphs[0]
-    fp.alignment = PP_ALIGN.RIGHT
-    frun = fp.add_run()
-    frun.text = f"{page_num}"
-    set_run_font(frun, 10, color=RGBColor(148, 163, 184))
-
-
-def add_bullets_box(slide, bullets, left, top, width, height, font_size=15):
-    box = slide.shapes.add_textbox(left, top, width, height)
-    tf = box.text_frame
-    tf.word_wrap = True
-    for i, item in enumerate(bullets):
-        p = tf.paragraphs[0] if i == 0 else tf.add_paragraph()
-        p.space_after = Pt(10)
-        run = p.add_run()
-        txt = str(item or "").strip()
-        run.text = txt if txt.startswith(("•", "-", "▪", "▶")) else f"•  {txt}"
-        set_run_font(run, font_size, color=RGBColor(30, 41, 59))
+    add_text(slide, str(page_num), Inches(0.6), Inches(7.05), Inches(12.133), Inches(0.3), 10, False, RGBColor(148, 163, 184), PP_ALIGN.RIGHT)
 
 
 def build_pptx_bytes(spec):
+    if isinstance(spec, list):
+        spec = {"slides": spec}
     prs = Presentation()
-    prs.slide_width = Inches(13.333)
-    prs.slide_height = Inches(7.5)
-    blank_layout = prs.slide_layouts[6]
-
+    prs.slide_width, prs.slide_height = Inches(13.333), Inches(7.5)
     theme_rgb = hex_to_rgb(spec.get("theme_color"), "1F4E79")
-    slides_spec = spec.get("slides") or []
-    if not slides_spec:
-        slides_spec = [{"layout": "title", "title": spec.get("title", "프레젠테이션"), "subtitle": ""}]
+    slides_spec = spec.get("slides") or [{"layout": "title", "title": spec.get("title", "프레젠테이션")}]
 
     for idx, s in enumerate(slides_spec, start=1):
-        slide = prs.slides.add_slide(blank_layout)
+        if not isinstance(s, dict):
+            s = {"layout": "bullets", "title": f"Slide {idx}", "bullets": [str(s)]}
+        slide = prs.slides.add_slide(prs.slide_layouts[6])
         layout = str(s.get("layout", "")).lower().strip()
-        title = s.get("title", "")
-        subtitle = s.get("subtitle", "")
+        title, subtitle = s.get("title", ""), s.get("subtitle", "")
         bullets = s.get("bullets") or s.get("items") or s.get("content") or []
-        if isinstance(bullets, str):
-            bullets = [line for line in bullets.splitlines() if line.strip()]
-        headers = s.get("headers") or []
-        rows = s.get("rows") or []
-        left_bullets = s.get("left_bullets") or []
-        right_bullets = s.get("right_bullets") or []
+        headers, rows = s.get("headers") or [], s.get("rows") or []
+        l_bullets, r_bullets = s.get("left_bullets") or [], s.get("right_bullets") or []
 
         if not layout:
-            if idx == 1 and not bullets and not rows and not left_bullets:
-                layout = "title"
-            elif headers or rows:
-                layout = "table"
-            elif left_bullets or right_bullets:
-                layout = "two_column"
-            else:
-                layout = "bullets"
+            layout = "title" if (idx == 1 and not bullets and not rows and not l_bullets) else (
+                "table" if (headers or rows) else ("two_column" if (l_bullets or r_bullets) else "bullets")
+            )
 
         if layout == "title":
             bg = slide.shapes.add_shape(MSO_SHAPE.RECTANGLE, Inches(0), Inches(0), Inches(13.333), Inches(7.5))
@@ -179,97 +140,58 @@ def build_pptx_bytes(spec):
             bg.fill.fore_color.rgb = theme_rgb
             bg.line.fill.background()
 
-            accent = slide.shapes.add_shape(MSO_SHAPE.RECTANGLE, Inches(0.9), Inches(2.3), Inches(0.14), Inches(2.4))
-            accent.fill.solid()
-            accent.fill.fore_color.rgb = RGBColor(96, 165, 250)
-            accent.line.fill.background()
+            acc = slide.shapes.add_shape(MSO_SHAPE.RECTANGLE, Inches(0.9), Inches(2.3), Inches(0.14), Inches(2.4))
+            acc.fill.solid()
+            acc.fill.fore_color.rgb = RGBColor(96, 165, 250)
+            acc.line.fill.background()
 
-            tbox = slide.shapes.add_textbox(Inches(1.3), Inches(2.25), Inches(11.0), Inches(1.6))
-            tf = tbox.text_frame
-            tf.word_wrap = True
-            p = tf.paragraphs[0]
-            r = p.add_run()
-            r.text = str(title or "제목 없음")
-            set_run_font(r, 38, bold=True, color=RGBColor(255, 255, 255))
-
+            add_text(slide, title or "제목 없음", Inches(1.3), Inches(2.25), Inches(11.0), Inches(1.6), 38, True, RGBColor(255, 255, 255))
             if subtitle:
-                sbox = slide.shapes.add_textbox(Inches(1.3), Inches(4.0), Inches(11.0), Inches(1.2))
-                stf = sbox.text_frame
-                stf.word_wrap = True
-                sp = stf.paragraphs[0]
-                sr = sp.add_run()
-                sr.text = str(subtitle)
-                set_run_font(sr, 18, color=RGBColor(219, 234, 254))
+                add_text(slide, subtitle, Inches(1.3), Inches(4.0), Inches(11.0), Inches(1.2), 18, False, RGBColor(219, 234, 254))
 
         elif layout == "table" and (headers or rows):
             add_slide_header(slide, title, idx, theme_rgb)
             top_y = Inches(1.3)
             if bullets:
-                add_bullets_box(slide, bullets[:3], Inches(0.6), Inches(1.2), Inches(12.133), Inches(1.0), font_size=13)
+                add_bullets_box(slide, bullets[:3], Inches(0.6), Inches(1.2), Inches(12.133), Inches(1.0), 13)
                 top_y = Inches(2.25)
 
-            col_count = len(headers) if headers else max((len(r) for r in rows), default=1)
-            all_table_rows = ([headers] if headers else []) + rows
-            max_display_rows = min(len(all_table_rows), 16)
-            all_table_rows = all_table_rows[:max_display_rows]
+            norm_rows = [r if isinstance(r, (list, tuple)) else [r] for r in rows]
+            all_rows = ([headers] if headers else []) + norm_rows
+            all_rows = all_rows[:16]
+            cols = max(len(headers), max((len(r) for r in norm_rows), default=0), 1)
+            row_h = min(Inches(0.48), (Inches(6.85) - top_y) / max(len(all_rows), 1))
+            tbl = slide.shapes.add_table(len(all_rows), cols, Inches(0.6), top_y, Inches(12.133), row_h * len(all_rows)).table
+            f_size = 12 if len(all_rows) <= 10 else 10
 
-            if col_count > 0 and max_display_rows > 0:
-                avail_h = Inches(6.85) - top_y
-                row_h = min(Inches(0.48), avail_h / max_display_rows)
-                table_shape = slide.shapes.add_table(
-                    max_display_rows, col_count, Inches(0.6), top_y, Inches(12.133), row_h * max_display_rows
-                )
-                tbl = table_shape.table
-                f_size = 12 if max_display_rows <= 10 else 10
-
-                for r_i, row_vals in enumerate(all_table_rows):
-                    is_hdr = bool(headers) and r_i == 0
-                    for c_i in range(col_count):
-                        cell = tbl.cell(r_i, c_i)
-                        cell.vertical_anchor = MSO_ANCHOR.MIDDLE
-                        val = row_vals[c_i] if c_i < len(row_vals) else ""
-                        cell.text = ""
-                        cp = cell.text_frame.paragraphs[0]
-                        cp.alignment = PP_ALIGN.CENTER if is_hdr else PP_ALIGN.LEFT
-                        cr = cp.add_run()
-                        cr.text = str(val if val is not None else "")
-                        if is_hdr:
-                            cell.fill.solid()
-                            cell.fill.fore_color.rgb = theme_rgb
-                            set_run_font(cr, f_size, bold=True, color=RGBColor(255, 255, 255))
-                        else:
-                            cell.fill.solid()
-                            cell.fill.fore_color.rgb = RGBColor(248, 250, 252) if r_i % 2 == 1 else RGBColor(255, 255, 255)
-                            set_run_font(cr, f_size, color=RGBColor(30, 41, 59))
+            for r_i, row_vals in enumerate(all_rows):
+                is_hdr = bool(headers) and r_i == 0
+                for c_i in range(cols):
+                    cell = tbl.cell(r_i, c_i)
+                    cell.vertical_anchor = MSO_ANCHOR.MIDDLE
+                    cell.text = ""
+                    cp = cell.text_frame.paragraphs[0]
+                    cp.alignment = PP_ALIGN.CENTER if is_hdr else PP_ALIGN.LEFT
+                    cell.fill.solid()
+                    cell.fill.fore_color.rgb = theme_rgb if is_hdr else (RGBColor(248, 250, 252) if r_i % 2 else RGBColor(255, 255, 255))
+                    val = row_vals[c_i] if c_i < len(row_vals) else ""
+                    set_run(cp.add_run(), "" if val is None else val, f_size, is_hdr, RGBColor(255, 255, 255) if is_hdr else RGBColor(30, 41, 59))
 
         elif layout == "two_column":
             add_slide_header(slide, title, idx, theme_rgb)
-            for c_title, c_bullets, x_pos in [
-                (s.get("left_title", ""), left_bullets, Inches(0.6)),
-                (s.get("right_title", ""), right_bullets, Inches(6.85)),
-            ]:
-                card = slide.shapes.add_shape(MSO_SHAPE.ROUNDED_RECTANGLE, x_pos, Inches(1.3), Inches(5.88), Inches(5.5))
+            for c_title, c_bullets, x in ((s.get("left_title", ""), l_bullets, Inches(0.6)), (s.get("right_title", ""), r_bullets, Inches(6.85))):
+                card = slide.shapes.add_shape(MSO_SHAPE.ROUNDED_RECTANGLE, x, Inches(1.3), Inches(5.88), Inches(5.5))
                 card.fill.solid()
                 card.fill.fore_color.rgb = RGBColor(248, 250, 252)
                 card.line.color.rgb = RGBColor(203, 213, 225)
-
                 if c_title:
-                    ct = slide.shapes.add_textbox(x_pos + Inches(0.25), Inches(1.48), Inches(5.38), Inches(0.45))
-                    cp = ct.text_frame.paragraphs[0]
-                    cr = cp.add_run()
-                    cr.text = str(c_title)
-                    set_run_font(cr, 17, bold=True, color=theme_rgb)
-
-                if isinstance(c_bullets, str):
-                    c_bullets = [x for x in c_bullets.splitlines() if x.strip()]
-                add_bullets_box(
-                    slide, c_bullets, x_pos + Inches(0.25), Inches(2.05), Inches(5.38), Inches(4.5), font_size=14
-                )
+                    add_text(slide, c_title, x + Inches(0.25), Inches(1.48), Inches(5.38), Inches(0.45), 17, True, theme_rgb)
+                add_bullets_box(slide, c_bullets, x + Inches(0.25), Inches(2.05), Inches(5.38), Inches(4.5), 14)
 
         else:
             add_slide_header(slide, title, idx, theme_rgb)
             if bullets:
-                add_bullets_box(slide, bullets, Inches(0.7), Inches(1.3), Inches(11.9), Inches(5.5), font_size=16)
+                add_bullets_box(slide, bullets, Inches(0.7), Inches(1.3), Inches(11.9), Inches(5.5), 16)
 
         if s.get("notes"):
             slide.notes_slide.notes_text_frame.text = str(s["notes"])
@@ -283,31 +205,29 @@ def build_pptx_bytes(spec):
 @app.post("/generate-pptx")
 async def generate_pptx(request: Request):
     if not HAS_PPTX:
-        return JSONResponse(
-            status_code=500,
-            content={"error": "python-pptx가 설치되지 않았습니다. requirements.txt에 python-pptx를 추가하세요."},
-        )
+        return JSONResponse(status_code=500, content={"error": "python-pptx가 설치되지 않았습니다."})
     try:
-        raw_body = await request.body()
         ctype = request.headers.get("content-type", "").lower()
         if "application/json" in ctype:
-            spec = json.loads(raw_body.decode("utf-8"))
+            spec = json.loads((await request.body()).decode("utf-8"))
+        elif "multipart/form-data" in ctype:
+            form = await request.form()
+            spec = json.loads(str(form.get("payload", "")))
         else:
-            parsed_qs = parse_qs(raw_body.decode("utf-8"))
-            payload_str = parsed_qs.get("payload", [""])[0]
+            payload_str = parse_qs((await request.body()).decode("utf-8")).get("payload", [""])[0]
             if not payload_str:
                 return JSONResponse(status_code=400, content={"error": "payload 데이터가 비어 있습니다."})
             spec = json.loads(payload_str)
 
-        filename = str(spec.get("filename") or "presentation.pptx").strip()
+        filename = str((spec.get("filename") if isinstance(spec, dict) else None) or "presentation.pptx").strip()
         if not filename.lower().endswith(".pptx"):
             filename += ".pptx"
-        safe_ascii = re.sub(r"[^A-Za-z0-9._-]", "_", filename) or "presentation.pptx"
-        if safe_ascii == ".pptx":
+        safe_ascii = re.sub(r"[^A-Za-z0-9._-]", "_", filename)
+        if not safe_ascii.strip("_.") or safe_ascii.strip("_.") == "pptx":
             safe_ascii = "presentation.pptx"
 
         buf = await asyncio.to_thread(build_pptx_bytes, spec)
-        print(f"[PPTX Success] '{filename}' ({len(spec.get('slides', []))}슬라이드) 생성 완료", flush=True)
+        print(f"[PPTX Success] '{filename}' 생성 완료", flush=True)
         return StreamingResponse(
             buf,
             media_type="application/vnd.openxmlformats-officedocument.presentationml.presentation",
@@ -333,14 +253,28 @@ def decode_text_bytes(raw_bytes):
     return raw_bytes.decode("utf-8", errors="replace")
 
 
+def format_rows(rows_iter, max_rows=500):
+    lines = []
+    for idx, row in enumerate(rows_iter, start=1):
+        if idx > max_rows:
+            lines.append(f"... (최대 {max_rows}행까지만 추출)")
+            break
+        cleaned = [("" if v is None else str(v).replace("\n", " ").strip()) for v in row]
+        while cleaned and cleaned[-1] == "":
+            cleaned.pop()
+        if any(cleaned):
+            lines.append(f"Row {idx}: " + " | ".join(cleaned))
+    return "\n".join(lines)
+
+
 def format_anthropic_http_error(status_code, raw_body):
     lower = raw_body.lower()
     if status_code == 413 or "request_too_large" in lower:
         return "⚠️ **[오류 413 - 업로드 용량 초과]** 첨부된 파일/이미지 총 용량이 클로드 서버 허용치(32MB)를 초과했습니다. 파일 수나 페이지 수를 줄여 다시 올려주세요."
     if status_code == 400:
-        if "prompt is too long" in lower or "too many tokens" in lower or "context" in lower:
+        if any(k in lower for k in ("prompt is too long", "too many tokens", "context")):
             return "⚠️ **[오류 400 - 대화/파일 분량 초과]** 대화 내용과 첨부파일 분량이 허용 한도를 넘었습니다. **[새 채팅]**을 열어 파일을 나누어 올려주세요."
-        if "image" in lower and ("exceeds" in lower or "too many" in lower or "could not process" in lower):
+        if "image" in lower and any(k in lower for k in ("exceeds", "too many", "could not process")):
             return "⚠️ **[오류 400 - 이미지/도면 처리 제한]** 이미지 개수가 너무 많거나(최대 100장), 손상된 이미지/파일이 포함되어 있습니다."
         return f"⚠️ **[오류 400 - 요청 형식 오류]** {raw_body}"
     if status_code in (401, 403):
@@ -362,18 +296,15 @@ def convert_pdf_base64_to_parts(b64_str, filename="document.pdf"):
             doc.close()
             return [{"type": "text", "text": f"⚠️ [암호화 오류] '{filename}' PDF는 열기 비밀번호가 잠겨 있어 읽을 수 없습니다. 비밀번호를 해제한 뒤 올려주세요."}]
 
-        num_pages = len(doc)
-        parts = []
+        num_pages, parts = len(doc), []
         try:
             for idx, page in enumerate(doc, start=1):
                 page_text = page.get_text("text").strip()
                 if num_pages > 3 and len(page_text) >= 120:
                     parts.append({"type": "text", "text": f"[{filename} - {idx}p]\n{page_text}"})
                     continue
-
                 use_png = num_pages <= 2
-                zooms = (1.8, 1.4, 1.0) if use_png else (1.5, 1.2, 1.0)
-                for zoom in zooms:
+                for zoom in ((1.8, 1.4, 1.0) if use_png else (1.5, 1.2, 1.0)):
                     pix = page.get_pixmap(matrix=fitz.Matrix(zoom, zoom), alpha=False)
                     img_bytes = pix.tobytes("png") if use_png else pix.tobytes("jpeg", jpg_quality=85)
                     if len(img_bytes) <= 4_500_000 or zoom == 1.0:
@@ -388,10 +319,9 @@ def convert_pdf_base64_to_parts(b64_str, filename="document.pdf"):
                         break
         finally:
             doc.close()
-        print(f"[Fast PDF] '{filename}' {num_pages}p -> {len(parts)}블록 변환 완료", flush=True)
+        print(f"[Fast PDF] '{filename}' {num_pages}p -> {len(parts)}블록", flush=True)
         return parts
     except Exception as e:
-        print(f"[Error] PDF convert failed ({filename}): {e}", flush=True)
         return [{"type": "text", "text": f"⚠️ [PDF 읽기 실패] '{filename}' 처리 중 오류가 발생했습니다: {e}"}]
 
 
@@ -400,26 +330,16 @@ def convert_xlsx_base64_to_text(b64_str, filename="excel.xlsx", max_rows=500):
         return f"⚠️ [서버 설정 오류] openpyxl이 설치되지 않아 '{filename}'을(를) 읽을 수 없습니다."
     try:
         wb = openpyxl.load_workbook(io.BytesIO(base64.b64decode(b64_str.strip())), data_only=True, read_only=True)
-        sections = []
         try:
-            for sname in wb.sheetnames:
-                rows = []
-                for idx, row in enumerate(wb[sname].iter_rows(values_only=True), start=1):
-                    if idx > max_rows:
-                        rows.append(f"... (최대 {max_rows}행까지만 추출)")
-                        break
-                    cleaned = [("" if v is None else str(v).replace("\n", " ").strip()) for v in row]
-                    while cleaned and cleaned[-1] == "":
-                        cleaned.pop()
-                    if any(cleaned):
-                        rows.append(f"Row {idx}: " + " | ".join(cleaned))
-                if rows:
-                    sections.append(f"[시트: {sname}]\n" + "\n".join(rows))
+            sections = [
+                f"[시트: {sname}]\n{txt}"
+                for sname in wb.sheetnames
+                if (txt := format_rows(wb[sname].iter_rows(values_only=True), max_rows))
+            ]
         finally:
             wb.close()
         return f"[첨부 엑셀: {filename}]\n" + ("\n\n".join(sections) if sections else "(빈 시트)")
     except Exception as e:
-        print(f"[Error] XLSX convert failed ({filename}): {e}", flush=True)
         return f"⚠️ [엑셀 읽기 실패] '{filename}' 파일이 암호화되었거나 손상되어 읽을 수 없습니다: {e}"
 
 
@@ -429,40 +349,26 @@ def convert_xls_base64_to_text(b64_str, filename="excel.xls", max_rows=500):
         if xlrd:
             try:
                 wb = xlrd.open_workbook(file_contents=raw)
-                sections = []
-                for sh in wb.sheets():
-                    rows = []
-                    for r in range(min(sh.nrows, max_rows)):
-                        cleaned = [str(sh.cell_value(r, c)).replace("\n", " ").strip() for c in range(sh.ncols)]
-                        while cleaned and cleaned[-1] == "":
-                            cleaned.pop()
-                        if any(cleaned):
-                            rows.append(f"Row {r + 1}: " + " | ".join(cleaned))
-                    if sh.nrows > max_rows:
-                        rows.append(f"... (최대 {max_rows}행까지만 추출)")
-                    if rows:
-                        sections.append(f"[시트: {sh.name}]\n" + "\n".join(rows))
+                sections = [
+                    f"[시트: {sh.name}]\n{txt}"
+                    for sh in wb.sheets()
+                    if (txt := format_rows(([sh.cell_value(r, c) for c in range(sh.ncols)] for r in range(sh.nrows)), max_rows))
+                ]
                 return f"[첨부 엑셀: {filename}]\n" + ("\n\n".join(sections) if sections else "(빈 시트)")
             except Exception:
                 pass
 
         decoded = decode_text_bytes(raw)
         if any(tag in decoded[:1000].lower() for tag in ("<table", "<html", "<tr")):
-            parser = SimpleHTMLTableParser()
-            parser.feed(decoded)
-            rows = [f"Row {i + 1}: " + " | ".join(r) for i, r in enumerate(parser.rows[:max_rows])]
-            return f"[첨부 엑셀(HTML): {filename}]\n" + ("\n".join(rows) if rows else decoded[:15000])
+            html_rows = [
+                row for tr in re.findall(r"<tr[^>]*>(.*?)</tr>", decoded, re.I | re.S)
+                if any(row := [re.sub(r"<[^>]+>", "", html.unescape(c)).replace("\n", " ").strip()
+                               for c in re.findall(r"<t[dh][^>]*>(.*?)</t[dh]>", tr, re.I | re.S)])
+            ]
+            return f"[첨부 엑셀(HTML): {filename}]\n" + (format_rows(html_rows, max_rows) or decoded[:15000])
         return f"[첨부 엑셀: {filename}]\n" + "\n".join(decoded.splitlines()[:max_rows])
     except Exception as e:
-        print(f"[Error] XLS convert failed ({filename}): {e}", flush=True)
         return f"⚠️ [구형 엑셀 읽기 실패] '{filename}' 처리 중 오류가 발생했습니다: {e}"
-
-
-def convert_csv_base64_to_text(b64_str, filename="data.csv"):
-    try:
-        return f"[첨부 파일: {filename}]\n{decode_text_bytes(base64.b64decode(b64_str.strip()))}"
-    except Exception as e:
-        return f"⚠️ [파일 읽기 실패] '{filename}' 처리 중 오류: {e}"
 
 
 def extract_part_url_and_name(part, p_type):
@@ -493,34 +399,27 @@ async def chat_completions(request: Request):
     requested_model = data.get("model", "claude-sonnet-5-5")
     req_max_tokens = min(max(int(data.get("max_tokens") or 16384), 1024), 65536)
 
-    anthropic_messages = []
-    system_prompt = ""
-    first_user_text = "새로운 대화"
+    anthropic_messages, system_prompt, first_user_text = [], "", "새로운 대화"
 
     for msg in messages:
-        role = msg.get("role")
-        content = msg.get("content")
-
+        role, content = msg.get("role"), msg.get("content")
         if role == "system":
-            if isinstance(content, str):
-                system_prompt = content
-            elif isinstance(content, list):
-                system_prompt = "\n".join(p.get("text", "") for p in content if isinstance(p, dict) and p.get("type") == "text")
+            system_prompt = content if isinstance(content, str) else (
+                "\n".join(p.get("text", "") for p in content if isinstance(p, dict) and p.get("type") == "text")
+                if isinstance(content, list) else ""
+            )
             continue
 
         anthropic_content = []
-        if isinstance(content, str):
-            if content:
-                anthropic_content.append({"type": "text", "text": content})
-                if role == "user" and first_user_text == "새로운 대화":
-                    first_user_text = content[:20]
-
+        if isinstance(content, str) and content:
+            anthropic_content.append({"type": "text", "text": content})
+            if role == "user" and first_user_text == "새로운 대화":
+                first_user_text = content[:20]
         elif isinstance(content, list):
             for part in content:
                 if not isinstance(part, dict):
                     continue
                 p_type = part.get("type")
-
                 if p_type == "text":
                     t_val = part.get("text", "")
                     if t_val:
@@ -528,7 +427,6 @@ async def chat_completions(request: Request):
                         if role == "user" and first_user_text == "새로운 대화":
                             first_user_text = t_val[:20]
                     continue
-
                 if p_type not in ("file", "input_file", "document", "image_url", "image"):
                     continue
 
@@ -545,51 +443,34 @@ async def chat_completions(request: Request):
                     except Exception as fe:
                         anthropic_content.append({"type": "text", "text": f"⚠️ [파일 다운로드 실패] '{filename or raw_url}' 불러오기 오류: {fe}"})
                         continue
-                elif "base64," in raw_url:
-                    header, b64_data = raw_url.split("base64,", 1)
                 else:
-                    header, b64_data = "", raw_url
+                    header, b64_data = raw_url.split("base64,", 1) if "base64," in raw_url else ("", raw_url)
 
-                b64_data = b64_data.strip()
-                fname_lower = filename.lower()
+                b64_data, fname_lower = b64_data.strip(), filename.lower()
 
                 if "application/pdf" in header or b64_data.startswith("JVBERi") or fname_lower.endswith(".pdf"):
-                    pdf_parts = await asyncio.to_thread(convert_pdf_base64_to_parts, b64_data, filename or "document.pdf")
-                    anthropic_content.extend(pdf_parts)
-                    continue
-
-                if ("spreadsheetml" in header or fname_lower.endswith((".xlsx", ".xlsm")) or (
+                    anthropic_content.extend(await asyncio.to_thread(convert_pdf_base64_to_parts, b64_data, filename or "document.pdf"))
+                elif "spreadsheetml" in header or fname_lower.endswith((".xlsx", ".xlsm")) or (
                     b64_data.startswith("UEsDB") and not fname_lower.endswith((".xls", ".docx", ".pptx", ".zip"))
                     and "wordprocessingml" not in header and "presentationml" not in header
-                )):
-                    xlsx_text = await asyncio.to_thread(convert_xlsx_base64_to_text, b64_data, filename or "excel.xlsx")
-                    anthropic_content.append({"type": "text", "text": xlsx_text})
-                    continue
-
-                if ("ms-excel" in header or "msexcel" in header or "x-xls" in header or fname_lower.endswith(".xls") or (
+                ):
+                    anthropic_content.append({"type": "text", "text": await asyncio.to_thread(convert_xlsx_base64_to_text, b64_data, filename or "excel.xlsx")})
+                elif "ms-excel" in header or "msexcel" in header or "x-xls" in header or fname_lower.endswith(".xls") or (
                     b64_data.startswith("0M8R4KGx") and not fname_lower.endswith((".doc", ".ppt", ".msg"))
-                )):
-                    xls_text = await asyncio.to_thread(convert_xls_base64_to_text, b64_data, filename or "excel.xls")
-                    anthropic_content.append({"type": "text", "text": xls_text})
-                    continue
-
-                if "text/csv" in header or "text/plain" in header or fname_lower.endswith((".csv", ".txt", ".tsv")):
-                    csv_text = await asyncio.to_thread(convert_csv_base64_to_text, b64_data, filename or "data.csv")
-                    anthropic_content.append({"type": "text", "text": csv_text})
-                    continue
-
-                if not ("image/" in header or b64_data.startswith(("/9j/", "iVBOR", "R0lGOD", "UklGR"))):
+                ):
+                    anthropic_content.append({"type": "text", "text": await asyncio.to_thread(convert_xls_base64_to_text, b64_data, filename or "excel.xls")})
+                elif "text/csv" in header or "text/plain" in header or fname_lower.endswith((".csv", ".txt", ".tsv")):
+                    txt = await asyncio.to_thread(lambda: f"[첨부 파일: {filename or 'data.csv'}]\n{decode_text_bytes(base64.b64decode(b64_data))}")
+                    anthropic_content.append({"type": "text", "text": txt})
+                elif "image/" in header or b64_data.startswith(("/9j/", "iVBOR", "R0lGOD", "UklGR")):
+                    mtype = "image/jpeg" if ("jpeg" in header or "jpg" in header or b64_data.startswith("/9j/")) else (
+                        "image/webp" if ("webp" in header or b64_data.startswith("UklGR")) else (
+                            "image/gif" if ("gif" in header or b64_data.startswith("R0lGOD")) else "image/png"
+                        )
+                    )
+                    anthropic_content.append({"type": "image", "source": {"type": "base64", "media_type": mtype, "data": b64_data}})
+                else:
                     anthropic_content.append({"type": "text", "text": f"⚠️ [미지원 파일 형식] '{filename or 'unknown'}' 파일은 직접 지원되지 않습니다. (.pdf, .xlsx, .xls, .csv, 이미지 지원)"})
-                    continue
-
-                mtype = "image/png"
-                if "jpeg" in header or "jpg" in header or b64_data.startswith("/9j/"):
-                    mtype = "image/jpeg"
-                elif "webp" in header or b64_data.startswith("UklGR"):
-                    mtype = "image/webp"
-                elif "gif" in header or b64_data.startswith("R0lGOD"):
-                    mtype = "image/gif"
-                anthropic_content.append({"type": "image", "source": {"type": "base64", "media_type": mtype, "data": b64_data}})
 
         if anthropic_content:
             anthropic_messages.append({"role": "user" if role == "user" else "assistant", "content": anthropic_content})
@@ -605,41 +486,24 @@ async def chat_completions(request: Request):
             "stream": True,
             "cache_control": {"type": "ephemeral"},
             "output_config": {"effort": CLAUDE_EFFORT},
+            **({"system": system_prompt} if system_prompt else {}),
         }
-        if system_prompt:
-            payload["system"] = system_prompt
 
-        # 🌟 사전 용량/수량 검증 (업로드 한도 초과 시 즉시 에러 메시지 표시)
-        image_count = sum(
-            1 for m in anthropic_messages for p in m["content"]
-            if isinstance(p, dict) and p.get("type") == "image"
-        )
+        image_count = sum(1 for m in anthropic_messages for p in m["content"] if isinstance(p, dict) and p.get("type") == "image")
         payload_mb = len(json.dumps(payload, ensure_ascii=False).encode("utf-8")) / (1024 * 1024)
-        precheck_error = None
-
-        if not ANTHROPIC_API_KEY:
-            precheck_error = "⚠️ **[서버 설정 오류]** `ANTHROPIC_API_KEY`가 비어 있습니다. Railway 환경변수를 확인하세요."
-        elif not anthropic_messages:
-            precheck_error = "⚠️ **[전송 불가]** 읽을 수 있는 질문이나 지원되는 첨부파일이 없습니다."
-        elif image_count > MAX_IMAGES_PER_REQUEST:
-            precheck_error = (
-                f"⚠️ **[이미지 수량 한도 초과]** 현재 대화방에 누적된 이미지/PDF 페이지가 **{image_count}장**으로 "
-                f"최대 허용치({MAX_IMAGES_PER_REQUEST}장)를 초과했습니다. **[새 채팅]**을 열어 파일을 나누어 올려주세요."
-            )
-        elif payload_mb > MAX_PAYLOAD_MB:
-            precheck_error = (
-                f"⚠️ **[전송 용량 한도 초과]** 현재 요청 데이터 크기가 **{payload_mb:.1f}MB**로 "
-                f"최대 허용치({MAX_PAYLOAD_MB:.0f}MB)를 초과했습니다. **[새 채팅]**을 열거나 파일 수/페이지 수를 줄여주세요."
-            )
+        precheck_error = (
+            "⚠️ **[서버 설정 오류]** `ANTHROPIC_API_KEY`가 비어 있습니다. Railway 환경변수를 확인하세요." if not ANTHROPIC_API_KEY else
+            "⚠️ **[전송 불가]** 읽을 수 있는 질문이나 지원되는 첨부파일이 없습니다." if not anthropic_messages else
+            f"⚠️ **[이미지 수량 한도 초과]** 현재 대화방 이미지/PDF 페이지가 **{image_count}장**으로 최대 허용치({MAX_IMAGES_PER_REQUEST}장)를 초과했습니다. **[새 채팅]**에서 파일을 나누어 올려주세요." if image_count > MAX_IMAGES_PER_REQUEST else
+            f"⚠️ **[전송 용량 한도 초과]** 요청 크기가 **{payload_mb:.1f}MB**로 최대 허용치({MAX_PAYLOAD_MB:.0f}MB)를 초과했습니다. **[새 채팅]**을 열거나 분량을 줄여주세요." if payload_mb > MAX_PAYLOAD_MB else None
+        )
 
         def make_chunk(delta, reason=None):
             return f"data: {json.dumps({'id': 'chatcmpl-proxy', 'object': 'chat.completion.chunk', 'created': created_time, 'model': requested_model, 'choices': [{'index': 0, 'delta': delta, 'finish_reason': reason}]})}\n\n"
 
         async def real_stream_generator():
             yield make_chunk({"role": "assistant", "content": ""})
-
             if precheck_error:
-                print(f"[Precheck Blocked] {precheck_error}", flush=True)
                 yield make_chunk({"content": precheck_error})
                 yield make_chunk({}, "stop")
                 yield "data: [DONE]\n\n"
@@ -654,41 +518,33 @@ async def chat_completions(request: Request):
                         yield make_chunk({"content": format_anthropic_http_error(resp.status_code, err_raw)})
                     else:
                         async for line in resp.aiter_lines():
-                            if not line.startswith("data:"):
-                                continue
-                            raw_json = line[5:].strip()
-                            if not raw_json or raw_json == "[DONE]":
+                            if not line.startswith("data:") or line[5:].strip() in ("", "[DONE]"):
                                 continue
                             try:
-                                evt = json.loads(raw_json)
+                                evt = json.loads(line[5:].strip())
                             except json.JSONDecodeError:
                                 continue
-
-                            evt_type = evt.get("type")
-                            if evt_type == "content_block_delta":
-                                delta = evt.get("delta", {})
-                                if delta.get("type") == "text_delta" and delta.get("text"):
-                                    yield make_chunk({"content": delta["text"]})
-                            elif evt_type == "message_delta":
+                            etype = evt.get("type")
+                            if etype == "content_block_delta" and evt.get("delta", {}).get("type") == "text_delta":
+                                if txt := evt["delta"].get("text"):
+                                    yield make_chunk({"content": txt})
+                            elif etype == "message_delta":
                                 stop_reason = evt.get("delta", {}).get("stop_reason") or stop_reason
-                            elif evt_type == "error":
+                            elif etype == "error":
                                 err_obj = evt.get("error", {})
-                                print(f"[Stream Error Event] {err_obj}", flush=True)
                                 yield make_chunk({"content": f"\n\n⚠️ **[AI 응답 중 오류 발생]** {err_obj.get('message', err_obj)}"})
 
-                        if stop_reason == "max_tokens":
-                            yield make_chunk({"content": f"\n\n---\n⚠️ **[출력 한도 중단 안내]** 답변 길이가 최대치({req_max_tokens:,} 토큰)에 도달하여 중단되었습니다. **`이어서 작성해 줘`**라고 입력하시면 나머지 내용을 이어서 출력합니다."})
-                        elif stop_reason == "model_context_window_exceeded":
-                            yield make_chunk({"content": "\n\n---\n⚠️ **[컨텍스트 한도 중단 안내]** 대화 및 첨부파일 총량이 모델 한도를 초과하여 중단되었습니다. **[새 채팅]**을 열어 파일 수를 줄여 진행해 주세요."})
-                        elif stop_reason == "refusal":
-                            yield make_chunk({"content": "\n\n---\n⚠️ **[응답 중단 안내]** 안전/보안 정책 사유로 AI가 응답 생성을 중단했습니다."})
-
+                        stop_msgs = {
+                            "max_tokens": f"\n\n---\n⚠️ **[출력 한도 중단 안내]** 답변이 최대치({req_max_tokens:,} 토큰)에 도달했습니다. **`이어서 작성해 줘`**라고 입력하시면 이어서 출력합니다.",
+                            "model_context_window_exceeded": "\n\n---\n⚠️ **[컨텍스트 한도 중단 안내]** 대화 및 첨부파일 총량이 한도를 초과했습니다. **[새 채팅]**에서 진행해 주세요.",
+                            "refusal": "\n\n---\n⚠️ **[응답 중단 안내]** 안전/보안 정책 사유로 응답 생성이 중단되었습니다.",
+                        }
+                        if stop_reason in stop_msgs:
+                            yield make_chunk({"content": stop_msgs[stop_reason]})
             except httpx.TimeoutException:
-                print("[Stream Timeout] Anthropic 응답 시간 초과", flush=True)
-                yield make_chunk({"content": "\n\n⚠️ **[시간 초과 오류]** 파일 용량이 너무 크거나 서버 응답이 120초를 초과해 중단되었습니다. 첨부 파일 수를 줄여 다시 시도해 주세요."})
+                yield make_chunk({"content": "\n\n⚠️ **[시간 초과 오류]** 파일 용량이 크거나 서버 응답이 120초를 초과해 중단되었습니다."})
             except Exception as e:
-                print(f"[Stream Exception] {e}", flush=True)
-                yield make_chunk({"content": f"\n\n⚠️ **[프록시 연결 오류]** 처리 중 예기치 않은 오류가 발생했습니다: {e}"})
+                yield make_chunk({"content": f"\n\n⚠️ **[프록시 연결 오류]** {e}"})
 
             yield make_chunk({}, "stop")
             yield "data: [DONE]\n\n"
@@ -704,10 +560,8 @@ async def chat_completions(request: Request):
         "messages": anthropic_messages,
         "max_tokens": 128,
         "output_config": {"effort": "low"},
+        **({"system": system_prompt} if system_prompt else {}),
     }
-    if system_prompt:
-        payload["system"] = system_prompt
-
     full_text = ""
     try:
         resp = await http_client.post("https://api.anthropic.com/v1/messages", json=payload, headers=headers)
@@ -715,7 +569,6 @@ async def chat_completions(request: Request):
             full_text = "".join(p.get("text", "") for p in resp.json().get("content", []) if p.get("type") == "text")
     except Exception:
         pass
-
     if not full_text.strip():
         full_text = first_user_text.replace("\n", " ").strip()[:20]
     return JSONResponse({
