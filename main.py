@@ -1,5 +1,6 @@
 import asyncio
 import base64
+import hashlib
 import io
 import json
 import os
@@ -11,7 +12,7 @@ import fitz
 import httpx
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 
 try:
     import openpyxl
@@ -49,6 +50,10 @@ if CLAUDE_EFFORT not in ("low", "medium", "high"):
 MAX_IMAGES_PER_REQUEST = 100
 MAX_PAYLOAD_MB = 30.0
 
+PPTX_CACHE_DIR = "/tmp/pptx_cache"
+os.makedirs(PPTX_CACHE_DIR, exist_ok=True)
+PPTX_MEM_CACHE = {}  # 최근 업로드 원본 .pptx 메모리 캐시 (최대 20개)
+
 http_client = httpx.AsyncClient(
     timeout=httpx.Timeout(120.0, read=120.0),
     limits=httpx.Limits(max_keepalive_connections=20, max_connections=50),
@@ -83,7 +88,101 @@ class SimpleHTMLTableParser(HTMLParser):
 
 
 # ==========================================
-# 1. 서버 직접 PPTX 생성 엔진 (python-pptx)
+# 1. PPTX 원본 캐싱 & In-Place 번역 엔진
+# ==========================================
+def save_pptx_cache(pptx_bytes):
+    file_id = hashlib.sha256(pptx_bytes).hexdigest()[:16]
+    PPTX_MEM_CACHE[file_id] = pptx_bytes
+    if len(PPTX_MEM_CACHE) > 20:
+        oldest_key = next(iter(PPTX_MEM_CACHE))
+        PPTX_MEM_CACHE.pop(oldest_key, None)
+    try:
+        with open(os.path.join(PPTX_CACHE_DIR, f"{file_id}.pptx"), "wb") as f:
+            f.write(pptx_bytes)
+    except Exception as e:
+        print(f"[Warning] PPTX disk cache write failed: {e}", flush=True)
+    return file_id
+
+
+def load_pptx_cache(file_id):
+    clean_id = re.sub(r"[^0-9a-fA-F]", "", str(file_id or ""))
+    if not clean_id:
+        return None
+    if clean_id in PPTX_MEM_CACHE:
+        return PPTX_MEM_CACHE[clean_id]
+    path = os.path.join(PPTX_CACHE_DIR, f"{clean_id}.pptx")
+    if os.path.isfile(path):
+        with open(path, "rb") as f:
+            data = f.read()
+        PPTX_MEM_CACHE[clean_id] = data
+        return data
+    return None
+
+
+def iter_shape_paragraphs(shapes):
+    for shape in shapes:
+        if getattr(shape, "has_text_frame", False):
+            for p in shape.text_frame.paragraphs:
+                if p.text.strip():
+                    yield "text", p
+        if getattr(shape, "has_table", False):
+            for row in shape.table.rows:
+                for cell in row.cells:
+                    for p in cell.text_frame.paragraphs:
+                        if p.text.strip():
+                            yield "table", p
+        if hasattr(shape, "shapes"):
+            yield from iter_shape_paragraphs(shape.shapes)
+
+
+def iter_pptx_paragraphs(prs, max_slides=100):
+    for s_idx, slide in enumerate(prs.slides, start=1):
+        if s_idx > max_slides:
+            break
+        p_idx = 0
+        for kind, p in iter_shape_paragraphs(slide.shapes):
+            yield s_idx, f"S{s_idx}_P{p_idx}", kind, p
+            p_idx += 1
+        if slide.has_notes_slide and slide.notes_slide.notes_text_frame:
+            for p in slide.notes_slide.notes_text_frame.paragraphs:
+                if p.text.strip():
+                    yield s_idx, f"S{s_idx}_N{p_idx}", "note", p
+                    p_idx += 1
+
+
+def replace_paragraph_text(p, new_text):
+    old_len = len(p.text.strip())
+    new_str = str(new_text if new_text is not None else "")
+    new_len = len(new_str.strip())
+
+    if p.runs:
+        main_run = max(p.runs, key=lambda r: len(r.text))
+        for r in p.runs:
+            r.text = new_str if r is main_run else ""
+        # 번역문이 원문보다 길어 도형 밖으로 넘치는 현상 완화
+        if old_len > 0 and new_len > old_len * 1.35 and main_run.font.size is not None:
+            main_run.font.size = Pt(max(8.0, main_run.font.size.pt * 0.88))
+    else:
+        p.text = new_str
+
+
+def build_translated_pptx_bytes(orig_bytes, translations):
+    prs = Presentation(io.BytesIO(orig_bytes))
+    targets = list(iter_pptx_paragraphs(prs, max_slides=200))
+    replaced = 0
+    for _, tid, _, p in targets:
+        if tid in translations:
+            replace_paragraph_text(p, translations[tid])
+            replaced += 1
+    print(f"[PPTX In-Place] 총 {len(targets)}문단 중 {replaced}문단 번역 치환 완료", flush=True)
+    buf = io.BytesIO()
+    prs.save(buf)
+    buf.seek(0)
+    return buf
+
+
+# ==========================================
+# 2. 서버 직접 새 PPTX 생성 엔진 (python-pptx)
 # ==========================================
 def hex_to_rgb(hex_str, default="1F4E79"):
     cleaned = re.sub(r"[^0-9A-Fa-f]", "", str(hex_str or ""))
@@ -303,8 +402,26 @@ async def generate_pptx(request: Request):
         if safe_ascii == ".pptx":
             safe_ascii = "presentation.pptx"
 
-        buf = await asyncio.to_thread(build_pptx_bytes, spec)
-        print(f"[PPTX Success] '{filename}' ({len(spec.get('slides', []))}슬라이드) 생성 완료", flush=True)
+        # 🌟 source_file_id + translations 가 있으면 원본 이미지/디자인 100% 유지한 채 번역 치환!
+        source_id = spec.get("source_file_id")
+        translations = spec.get("translations")
+        if source_id and isinstance(translations, dict):
+            orig_bytes = load_pptx_cache(source_id)
+            if not orig_bytes:
+                return HTMLResponse(
+                    status_code=404,
+                    content=(
+                        "<html><body style='font-family:sans-serif;padding:40px;'>"
+                        "<h3>⚠️ 원본 PPTX 임시 세션이 만료되었습니다</h3>"
+                        "<p>서버 재배포 등으로 임시 캐시가 초기화되었습니다. 채팅창에서 한 번 더 생성 요청을 해주세요.</p>"
+                        "</body></html>"
+                    ),
+                )
+            buf = await asyncio.to_thread(build_translated_pptx_bytes, orig_bytes, translations)
+        else:
+            buf = await asyncio.to_thread(build_pptx_bytes, spec)
+
+        print(f"[PPTX Success] '{filename}' 생성 완료", flush=True)
         return StreamingResponse(
             buf,
             media_type="application/vnd.openxmlformats-officedocument.presentationml.presentation",
@@ -315,11 +432,14 @@ async def generate_pptx(request: Request):
         )
     except Exception as e:
         print(f"[PPTX Error] {e}", flush=True)
-        return JSONResponse(status_code=400, content={"error": f"PPTX 생성 오류: {e}"})
+        return HTMLResponse(
+            status_code=400,
+            content=f"<html><body style='font-family:sans-serif;padding:40px;'><h3>⚠️ PPTX 생성 오류</h3><p>{e}</p></body></html>",
+        )
 
 
 # ==========================================
-# 2. PDF / 엑셀 / PPTX / Claude 스트리밍 프록시
+# 3. PDF / 엑셀 / PPTX / Claude 스트리밍 프록시
 # ==========================================
 def decode_text_bytes(raw_bytes):
     for enc in ("utf-8-sig", "utf-8", "cp949", "euc-kr"):
@@ -462,52 +582,34 @@ def convert_csv_base64_to_text(b64_str, filename="data.csv"):
         return f"⚠️ [파일 읽기 실패] '{filename}' 처리 중 오류: {e}"
 
 
-def extract_pptx_shapes(shapes, texts, tables):
-    for shape in shapes:
-        if getattr(shape, "has_text_frame", False):
-            txt = "\n".join(p.text.strip() for p in shape.text_frame.paragraphs if p.text.strip())
-            if txt:
-                texts.append(txt)
-        if getattr(shape, "has_table", False):
-            t_rows = []
-            for r_idx, row in enumerate(shape.table.rows, start=1):
-                cells = [c.text.replace("\n", " ").strip() for c in row.cells]
-                if any(cells):
-                    t_rows.append(f"Row {r_idx}: " + " | ".join(cells))
-            if t_rows:
-                tables.append("\n".join(t_rows))
-        if hasattr(shape, "shapes"):
-            extract_pptx_shapes(shape.shapes, texts, tables)
-
-
 def convert_pptx_base64_to_text(b64_str, filename="presentation.pptx", max_slides=100):
     if not HAS_PPTX:
         return f"⚠️ [서버 설정 오류] python-pptx가 설치되지 않아 '{filename}'을(를) 읽을 수 없습니다."
     try:
-        prs = Presentation(io.BytesIO(base64.b64decode(b64_str.strip())))
+        pptx_bytes = base64.b64decode(b64_str.strip())
+        source_id = save_pptx_cache(pptx_bytes)
+        prs = Presentation(io.BytesIO(pptx_bytes))
+
+        slides_map = {}
+        for s_idx, tid, kind, p in iter_pptx_paragraphs(prs, max_slides=max_slides):
+            slides_map.setdefault(s_idx, []).append(f"[{tid}] ({kind}) {p.text.strip()}")
+
         sections = []
-        for idx, slide in enumerate(prs.slides, start=1):
-            if idx > max_slides:
-                sections.append(f"... (최대 {max_slides}슬라이드까지만 추출)")
-                break
-            texts, tables = [], []
-            extract_pptx_shapes(slide.shapes, texts, tables)
-            notes_txt = ""
-            if slide.has_notes_slide and slide.notes_slide.notes_text_frame:
-                notes_txt = slide.notes_slide.notes_text_frame.text.strip()
+        for s_idx in range(1, min(len(prs.slides), max_slides) + 1):
+            lines = slides_map.get(s_idx, [])
+            if lines:
+                sections.append(f"[슬라이드 {s_idx}]\n" + "\n".join(lines))
+        if len(prs.slides) > max_slides:
+            sections.append(f"... (최대 {max_slides}슬라이드까지만 추출)")
 
-            slide_parts = []
-            if texts:
-                slide_parts.append("\n".join(texts))
-            if tables:
-                slide_parts.append("[표]\n" + "\n\n".join(tables))
-            if notes_txt:
-                slide_parts.append(f"[발표자 노트]\n{notes_txt}")
-
-            if slide_parts:
-                sections.append(f"[슬라이드 {idx}]\n" + "\n\n".join(slide_parts))
-        print(f"[Magic Hook] PPTX '{filename}' {len(prs.slides)}슬라이드 변환 완료", flush=True)
-        return f"[첨부 PPTX: {filename}]\n" + ("\n\n".join(sections) if sections else "(텍스트가 없는 슬라이드)")
+        print(f"[Magic Hook] PPTX '{filename}' (ID={source_id}, {len(prs.slides)}슬라이드) 캐싱 및 추출 완료", flush=True)
+        header_note = (
+            f"[첨부 PPTX: {filename} | SOURCE_FILE_ID: {source_id} | 총 {len(prs.slides)}슬라이드]\n"
+            f"※ 이 PPTX의 번역본/수정본 다운로드를 요청받으면 새 슬라이드를 만들지 말고, "
+            f"pptData에 \"source_file_id\": \"{source_id}\" 와 \"translations\": {{\"S1_P0\": \"번역된 문장\", ...}} 만 담아 "
+            f"/generate-pptx 로 전송하십시오. (원본의 모든 이미지·로고·도형·레이아웃이 100% 유지됩니다.)"
+        )
+        return header_note + "\n\n" + ("\n\n".join(sections) if sections else "(텍스트가 없는 슬라이드)")
     except Exception as e:
         print(f"[Error] PPTX convert failed ({filename}): {e}", flush=True)
         return f"⚠️ [PPTX 읽기 실패] '{filename}' 파일이 암호화되었거나 손상되어 읽을 수 없습니다: {e}"
@@ -606,13 +708,20 @@ async def chat_completions(request: Request):
                     anthropic_content.extend(pdf_parts)
                     continue
 
-                if "presentationml" in header or fname_lower.endswith((".pptx", ".ppsx")):
+                if "presentationml" in header or fname_lower.endswith((".pptx", ".ppsx", ".potx")):
                     pptx_text = await asyncio.to_thread(convert_pptx_base64_to_text, b64_data, filename or "presentation.pptx")
                     anthropic_content.append({"type": "text", "text": pptx_text})
                     continue
 
+                if "ms-powerpoint" in header or fname_lower.endswith(".ppt"):
+                    anthropic_content.append({
+                        "type": "text",
+                        "text": f"⚠️ [구형 .ppt 안내] '{filename or 'file.ppt'}'은(는) 구형 파워포인트 형식입니다. PowerPoint에서 F12 → '.pptx' 또는 '.pdf'로 저장한 뒤 다시 올려주세요."
+                    })
+                    continue
+
                 if ("spreadsheetml" in header or fname_lower.endswith((".xlsx", ".xlsm")) or (
-                    b64_data.startswith("UEsDB") and not fname_lower.endswith((".xls", ".docx", ".pptx", ".ppsx", ".zip"))
+                    b64_data.startswith("UEsDB") and not fname_lower.endswith((".xls", ".docx", ".pptx", ".ppsx", ".potx", ".zip"))
                     and "wordprocessingml" not in header and "presentationml" not in header
                 )):
                     xlsx_text = await asyncio.to_thread(convert_xlsx_base64_to_text, b64_data, filename or "excel.xlsx")
