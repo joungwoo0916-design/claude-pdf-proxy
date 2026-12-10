@@ -52,7 +52,7 @@ MAX_PAYLOAD_MB = 30.0
 
 PPTX_CACHE_DIR = "/tmp/pptx_cache"
 os.makedirs(PPTX_CACHE_DIR, exist_ok=True)
-PPTX_MEM_CACHE = {}  # 최근 업로드 원본 .pptx 메모리 캐시 (최대 20개)
+PPTX_MEM_CACHE = {}
 
 http_client = httpx.AsyncClient(
     timeout=httpx.Timeout(120.0, read=120.0),
@@ -155,13 +155,13 @@ def replace_paragraph_text(p, new_text):
     new_str = str(new_text if new_text is not None else "")
     new_len = len(new_str.strip())
 
-    if p.runs:
-        main_run = max(p.runs, key=lambda r: len(r.text))
-        for r in p.runs:
-            r.text = new_str if r is main_run else ""
-        # 번역문이 원문보다 길어 도형 밖으로 넘치는 현상 완화
-        if old_len > 0 and new_len > old_len * 1.35 and main_run.font.size is not None:
-            main_run.font.size = Pt(max(8.0, main_run.font.size.pt * 0.88))
+    runs = list(p.runs)
+    if runs:
+        main_idx = max(range(len(runs)), key=lambda i: len(runs[i].text))
+        for i, r in enumerate(runs):
+            r.text = new_str if i == main_idx else ""
+        if old_len > 0 and new_len > old_len * 1.35 and runs[main_idx].font.size is not None:
+            runs[main_idx].font.size = Pt(max(8.0, runs[main_idx].font.size.pt * 0.88))
     else:
         p.text = new_str
 
@@ -402,7 +402,6 @@ async def generate_pptx(request: Request):
         if safe_ascii == ".pptx":
             safe_ascii = "presentation.pptx"
 
-        # 🌟 source_file_id + translations 가 있으면 원본 이미지/디자인 100% 유지한 채 번역 치환!
         source_id = spec.get("source_file_id")
         translations = spec.get("translations")
         if source_id and isinstance(translations, dict):
