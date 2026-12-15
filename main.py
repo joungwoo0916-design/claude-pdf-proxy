@@ -675,6 +675,97 @@ def save_generated_deck_sync(spec):
     return meta
 
 
+def parse_pptx_spec_json(raw_text):
+    cleaned = raw_text.strip()
+    cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"\s*```$", "", cleaned)
+    try:
+        return json.loads(cleaned)
+    except json.JSONDecodeError:
+        m = re.search(r"\{.*\}", cleaned, re.DOTALL)
+        if m:
+            return json.loads(m.group(0))
+        raise
+
+
+def needs_translation(text):
+    t = str(text or "").strip()
+    if not t:
+        return False
+    return bool(re.search(r"[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]|[A-Za-z]{2,}", t))
+
+
+async def translate_batch_with_claude(batch_dict, target_lang_name, sem):
+    if not batch_dict:
+        return {}
+    sys_msg = (
+        f"You are a technical translator for semiconductor, SMT, PCBA, and QA engineering reports. "
+        f"Translate EVERY value in the input JSON object into natural, accurate {target_lang_name}. "
+        f"Return ONLY a valid JSON object with the EXACT same keys. Do NOT omit any key. "
+        f"Keep part numbers, sample IDs (1#, 18#), units (um, mm, %), dates, and technical acronyms (PCB, PCBA, SEM, EDS, SMT, NG) accurate."
+    )
+    payload = {
+        "model": "claude-sonnet-5-5",
+        "max_tokens": 8192,
+        "system": sys_msg,
+        "output_config": {"effort": "low"},
+        "messages": [{"role": "user", "content": json.dumps(batch_dict, ensure_ascii=False)}],
+    }
+    headers = {"x-api-key": ANTHROPIC_API_KEY, "anthropic-version": "2023-06-01", "content-type": "application/json"}
+    async with sem:
+        resp = await http_client.post("https://api.anthropic.com/v1/messages", json=payload, headers=headers)
+        if resp.status_code != 200:
+            raise RuntimeError(f"번역 API 오류 {resp.status_code}: {resp.text[:300]}")
+        txt = "".join(p.get("text", "") for p in resp.json().get("content", []) if p.get("type") == "text")
+        return parse_pptx_spec_json(txt)
+
+
+async def translate_pptx_in_batches(orig_bytes, target_lang="ko"):
+    lang_map = {"ko": "Korean", "en": "English", "zh": "Chinese", "ja": "Japanese", "vi": "Vietnamese"}
+    target_lang_name = lang_map.get(str(target_lang or "ko").lower(), str(target_lang or "Korean"))
+
+    prs = Presentation(io.BytesIO(orig_bytes))
+    targets = list(iter_pptx_paragraphs(prs, max_slides=200))
+    to_translate = [(tid, p.text.strip()) for _, tid, _, p in targets if needs_translation(p.text)]
+
+    batch_size = 40
+    batches = [dict(to_translate[i:i + batch_size]) for i in range(0, len(to_translate), batch_size)]
+    sem = asyncio.Semaphore(4)
+
+    results = await asyncio.gather(*(translate_batch_with_claude(b, target_lang_name, sem) for b in batches))
+    merged = {}
+    for res in results:
+        if isinstance(res, dict):
+            merged.update(res)
+
+    missing = {tid: txt for tid, txt in to_translate if tid not in merged or not str(merged.get(tid, "")).strip()}
+    if missing:
+        print(f"[PPTX Batch] 누락 {len(missing)}건 재번역 실행", flush=True)
+        for i in range(0, len(missing), batch_size):
+            sub_keys = list(missing.keys())[i:i + batch_size]
+            sub_dict = {k: missing[k] for k in sub_keys}
+            retry_res = await translate_batch_with_claude(sub_dict, target_lang_name, sem)
+            if isinstance(retry_res, dict):
+                merged.update(retry_res)
+
+    print(f"[PPTX Batch] 전체 {len(to_translate)}문단 중 {len(merged)}문단 번역 완료", flush=True)
+    return merged
+
+
+async def save_translated_deck_async(spec):
+    source_id = spec.get("source_file_id")
+    orig_bytes = load_pptx_cache(source_id)
+    if not orig_bytes:
+        raise RuntimeError("원본 PPTX 세션 캐시가 만료되었습니다. 파일을 다시 첨부해 요청해 주세요.")
+    translations = await translate_pptx_in_batches(orig_bytes, spec.get("target_lang", "ko"))
+    full_spec = {
+        "filename": spec.get("filename") or "번역본.pptx",
+        "source_file_id": source_id,
+        "translations": translations,
+    }
+    return await asyncio.to_thread(save_generated_deck_sync, full_spec)
+
+
 def load_deck_meta(deck_id):
     clean_id = re.sub(r"[^0-9a-fA-F]", "", str(deck_id or ""))
     if not clean_id:
@@ -688,13 +779,6 @@ def load_deck_meta(deck_id):
         PPTX_DECK_CACHE[clean_id] = meta
         return meta
     return None
-
-
-def parse_pptx_spec_json(raw_text):
-    cleaned = raw_text.strip()
-    cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned, flags=re.IGNORECASE)
-    cleaned = re.sub(r"\s*```$", "", cleaned)
-    return json.loads(cleaned)
 
 
 @app.get("/download-pptx/{deck_id}")
@@ -835,7 +919,7 @@ async def preview_deck_page(deck_id: str):
       const d = document.createElement('div');
       d.className = 'thumb';
       d.innerHTML = '<img src="' + url + '"><span>슬라이드 ' + (i + 1) + '</span>';
-      d.onclick = () => {{ idx = i; isGrid = false; toggleGrid(); isGrid = false; singleView.style.display='block'; gridView.style.display='none'; render(); }};
+      d.onclick = () => {{ idx = i; isGrid = false; singleView.style.display='block'; gridView.style.display='none'; render(); }};
       gridView.appendChild(d);
     }});
     document.addEventListener('keydown', (e) => {{
@@ -870,7 +954,10 @@ async def generate_pptx(request: Request):
                 return JSONResponse(status_code=400, content={"error": "payload 데이터가 비어 있습니다."})
             spec = json.loads(payload_str)
 
-        meta = await asyncio.to_thread(save_generated_deck_sync, spec)
+        if spec.get("action") == "translate" and spec.get("source_file_id"):
+            meta = await save_translated_deck_async(spec)
+        else:
+            meta = await asyncio.to_thread(save_generated_deck_sync, spec)
         return await download_pptx_by_id(meta["deck_id"])
     except Exception as e:
         print(f"[PPTX Error] {e}", flush=True)
@@ -1038,10 +1125,8 @@ def convert_ppt_or_pptx_base64_to_parts(b64_str, filename="presentation.pptx", i
         source_id = save_pptx_cache(pptx_bytes)
         prs = Presentation(io.BytesIO(pptx_bytes))
 
-        # 1) 내부 개별 이미지 추출 (재사용용 IMG_S... ID 부여)
         img_info_lines = extract_pptx_images(prs, source_id, max_slides=max_slides)
 
-        # 2) 문단 추출 (병합 셀 중복 제거 적용)
         slides_map = {}
         for s_idx, tid, kind, p in iter_pptx_paragraphs(prs, max_slides=max_slides):
             slides_map.setdefault(s_idx, []).append(f"[{tid}] ({kind}) {p.text.strip()}")
@@ -1062,13 +1147,14 @@ def convert_ppt_or_pptx_base64_to_parts(b64_str, filename="presentation.pptx", i
 
         header_note = (
             f"[첨부 PPT: {filename} | SOURCE_FILE_ID: {source_id} | 총 {total_slides}슬라이드]\n"
-            f"※ 이 PPT의 번역/수정본 다운로드를 요청받으면 반드시 <pptx_spec>{{\"filename\":\"번역본.pptx\",\"source_file_id\":\"{source_id}\",\"translations\":{{\"S1_P0\":\"번역문\",...}}}}</pptx_spec> 형식을 출력하십시오. (원본 이미지·로고·도형·서식이 100% 유지되며, 번역할 문단만 빠짐없이 포함하십시오.)\n"
-            f"※ 이 PPT의 이미지를 활용한 새 PPT 제작 요청 시에는 source_file_id(\"{source_id}\")와 아래 IMG_S... ID를 slides의 image_id에 지정하십시오."
+            f"※ 이 PPT 전체의 번역본 다운로드를 요청받으면 문단을 직접 나열하지 말고 반드시 "
+            f"<pptx_spec>{{\"action\":\"translate\",\"source_file_id\":\"{source_id}\",\"target_lang\":\"ko\",\"filename\":\"번역본.pptx\"}}</pptx_spec> 한 줄만 출력하십시오. "
+            f"(서버가 모든 슬라이드·표·텍스트박스를 100% 빠짐없이 번역하며 원본 이미지·서식을 그대로 유지합니다.)\n"
+            f"※ 일부 문구만 수정하거나 이미지를 활용한 새 PPT 제작 시에는 translations 또는 slides 방식을 사용하십시오."
         )
         full_text = header_note + "\n\n" + img_section + "\n\n" + ("\n\n".join(sections) if sections else "(텍스트가 없는 슬라이드)")
         parts = [{"type": "text", "text": full_text}]
 
-        # 3) 슬라이드 시각 이미지 렌더링 (AI가 실제 사진/도표/레이아웃을 볼 수 있도록 첨부)
         try:
             vis_limit = min(total_slides, 25)
             zoom = 1.25 if total_slides <= 12 else 0.95
@@ -1311,6 +1397,12 @@ async def chat_completions(request: Request):
         OPEN_TAG = "<pptx_spec>"
         CLOSE_TAG = "</pptx_spec>"
 
+        async def handle_spec_execution(spec_raw):
+            spec_obj = parse_pptx_spec_json(spec_raw)
+            if spec_obj.get("action") == "translate" and spec_obj.get("source_file_id"):
+                return await save_translated_deck_async(spec_obj)
+            return await asyncio.to_thread(save_generated_deck_sync, spec_obj)
+
         async def real_stream_generator():
             yield make_chunk({"role": "assistant", "content": ""})
 
@@ -1367,8 +1459,7 @@ async def chat_completions(request: Request):
                                                 spec_buf = ""
                                                 pending_buf = rest
                                                 try:
-                                                    spec_obj = parse_pptx_spec_json(spec_raw)
-                                                    meta = await asyncio.to_thread(save_generated_deck_sync, spec_obj)
+                                                    meta = await handle_spec_execution(spec_raw)
                                                     yield make_chunk({"content": format_deck_markdown(meta)})
                                                 except Exception as pe:
                                                     print(f"[PPTX Spec Error] {pe} | raw={spec_raw[:400]}", flush=True)
@@ -1376,7 +1467,6 @@ async def chat_completions(request: Request):
                                                 continue
                                             break
                                         else:
-                                            # <pptx_spec> 부분 접두사만 대기시키고 나머지는 즉시 출력
                                             hold = 0
                                             for k in range(min(len(OPEN_TAG) - 1, len(pending_buf)), 0, -1):
                                                 if OPEN_TAG.startswith(pending_buf[-k:]):
@@ -1395,8 +1485,7 @@ async def chat_completions(request: Request):
                                         spec_buf = ""
                                         pending_buf = rest
                                         try:
-                                            spec_obj = parse_pptx_spec_json(spec_raw)
-                                            meta = await asyncio.to_thread(save_generated_deck_sync, spec_obj)
+                                            meta = await handle_spec_execution(spec_raw)
                                             yield make_chunk({"content": format_deck_markdown(meta)})
                                         except Exception as pe:
                                             print(f"[PPTX Spec Error] {pe} | raw={spec_raw[:400]}", flush=True)
@@ -1411,8 +1500,7 @@ async def chat_completions(request: Request):
                             yield make_chunk({"content": pending_buf})
                         if in_spec and spec_buf:
                             try:
-                                spec_obj = parse_pptx_spec_json(spec_buf)
-                                meta = await asyncio.to_thread(save_generated_deck_sync, spec_obj)
+                                meta = await handle_spec_execution(spec_buf)
                                 yield make_chunk({"content": format_deck_markdown(meta)})
                             except Exception as pe:
                                 yield make_chunk({"content": f"\n\n⚠️ **[PPTX 데이터 생성 중단]** 응답이 중간에 끊겨 PPTX를 완성하지 못했습니다. ({pe})"})
