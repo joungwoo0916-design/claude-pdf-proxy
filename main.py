@@ -1,18 +1,22 @@
 import asyncio
 import base64
 import hashlib
+import html as html_lib
 import io
 import json
 import os
 import re
+import subprocess
+import tempfile
 import time
+import uuid
 from html.parser import HTMLParser
 from urllib.parse import parse_qs, quote
 import fitz
 import httpx
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
+from fastapi.responses import HTMLResponse, JSONResponse, Response, StreamingResponse
 
 try:
     import openpyxl
@@ -27,7 +31,7 @@ except ImportError:
 try:
     from pptx import Presentation
     from pptx.dml.color import RGBColor
-    from pptx.enum.shapes import MSO_SHAPE
+    from pptx.enum.shapes import MSO_SHAPE, MSO_SHAPE_TYPE
     from pptx.enum.text import MSO_ANCHOR, PP_ALIGN
     from pptx.util import Inches, Pt
     HAS_PPTX = True
@@ -46,13 +50,20 @@ ANTHROPIC_API_KEY = os.environ.get("ANTHROPIC_API_KEY", "").strip()
 CLAUDE_EFFORT = os.environ.get("CLAUDE_EFFORT", "low").strip().lower()
 if CLAUDE_EFFORT not in ("low", "medium", "high"):
     CLAUDE_EFFORT = "low"
+PUBLIC_BASE_URL = os.environ.get("PUBLIC_BASE_URL", "https://claude-pdf-proxy-production.up.railway.app").rstrip("/")
 
 MAX_IMAGES_PER_REQUEST = 100
 MAX_PAYLOAD_MB = 30.0
 
 PPTX_CACHE_DIR = "/tmp/pptx_cache"
+PPTX_DECK_DIR = "/tmp/pptx_decks"
 os.makedirs(PPTX_CACHE_DIR, exist_ok=True)
+os.makedirs(PPTX_DECK_DIR, exist_ok=True)
+
 PPTX_MEM_CACHE = {}
+PPTX_MEDIA_CACHE = {}   # {source_file_id: {img_id: {"bytes": b, "ext": "png", ...}}}
+UPLOAD_IMG_CACHE = {}   # {upload_img_id: bytes}
+PPTX_DECK_CACHE = {}    # {deck_id: {"filename": str, "slide_count": int, "pptx_path": str}}
 
 http_client = httpx.AsyncClient(
     timeout=httpx.Timeout(120.0, read=120.0),
@@ -87,15 +98,58 @@ class SimpleHTMLTableParser(HTMLParser):
             self._row = None
 
 
-# ==========================================
-# 1. PPTX 원본 캐싱 & In-Place 번역 엔진
-# ==========================================
+def soffice_convert(input_bytes, input_ext, target_fmt, timeout_sec=60):
+    ext = input_ext if input_ext.startswith(".") else f".{input_ext}"
+    with tempfile.TemporaryDirectory() as tmpdir:
+        in_path = os.path.join(tmpdir, f"input{ext}")
+        profile_dir = os.path.join(tmpdir, f"lo_prof_{uuid.uuid4().hex[:8]}")
+        with open(in_path, "wb") as f:
+            f.write(input_bytes)
+        cmd = [
+            "soffice",
+            "--headless",
+            "--norestore",
+            "--nolockcheck",
+            f"-env:UserInstallation=file://{profile_dir}",
+            "--convert-to",
+            target_fmt,
+            "--outdir",
+            tmpdir,
+            in_path,
+        ]
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout_sec)
+        out_path = os.path.join(tmpdir, f"input.{target_fmt}")
+        if not os.path.isfile(out_path):
+            raise RuntimeError(f"LibreOffice 변환 실패 ({target_fmt}): {res.stderr or res.stdout}")
+        with open(out_path, "rb") as f:
+            return f.read()
+
+
+def render_pptx_to_images(pptx_bytes, max_slides=50, fmt="png", zoom=1.5, jpg_quality=85):
+    pdf_bytes = soffice_convert(pptx_bytes, ".pptx", "pdf", timeout_sec=60)
+    doc = fitz.open(stream=pdf_bytes, filetype="pdf")
+    images = []
+    try:
+        for idx, page in enumerate(doc, start=1):
+            if idx > max_slides:
+                break
+            pix = page.get_pixmap(matrix=fitz.Matrix(zoom, zoom), alpha=False)
+            if fmt == "png":
+                images.append(pix.tobytes("png"))
+            else:
+                images.append(pix.tobytes("jpeg", jpg_quality=jpg_quality))
+    finally:
+        doc.close()
+    return images
+
+
 def save_pptx_cache(pptx_bytes):
     file_id = hashlib.sha256(pptx_bytes).hexdigest()[:16]
     PPTX_MEM_CACHE[file_id] = pptx_bytes
     if len(PPTX_MEM_CACHE) > 20:
-        oldest_key = next(iter(PPTX_MEM_CACHE))
-        PPTX_MEM_CACHE.pop(oldest_key, None)
+        old_k = next(iter(PPTX_MEM_CACHE))
+        PPTX_MEM_CACHE.pop(old_k, None)
+        PPTX_MEDIA_CACHE.pop(old_k, None)
     try:
         with open(os.path.join(PPTX_CACHE_DIR, f"{file_id}.pptx"), "wb") as f:
             f.write(pptx_bytes)
@@ -119,51 +173,145 @@ def load_pptx_cache(file_id):
     return None
 
 
-def iter_shape_paragraphs(shapes):
+def save_upload_image_cache(img_bytes):
+    img_id = f"UPLOAD_IMG_{hashlib.sha256(img_bytes).hexdigest()[:8]}"
+    UPLOAD_IMG_CACHE[img_id] = img_bytes
+    if len(UPLOAD_IMG_CACHE) > 80:
+        UPLOAD_IMG_CACHE.pop(next(iter(UPLOAD_IMG_CACHE)), None)
+    return img_id
+
+
+def iter_picture_shapes(shapes):
+    for shape in shapes:
+        if shape.shape_type in (MSO_SHAPE_TYPE.PICTURE, MSO_SHAPE_TYPE.PLACEHOLDER):
+            try:
+                _ = shape.image
+                yield shape
+            except Exception:
+                pass
+        if hasattr(shape, "shapes"):
+            yield from iter_picture_shapes(shape.shapes)
+
+
+def extract_pptx_images(prs, source_file_id, max_slides=100):
+    media_map = {}
+    info_lines = []
+    for s_idx, slide in enumerate(prs.slides, start=1):
+        if s_idx > max_slides:
+            break
+        img_idx = 0
+        for shape in iter_picture_shapes(slide.shapes):
+            try:
+                img = shape.image
+                blob = img.blob
+                if not blob:
+                    continue
+                img_idx += 1
+                img_id = f"IMG_S{s_idx}_{img_idx}"
+                w_px, h_px = img.size
+                media_map[img_id] = {
+                    "bytes": blob,
+                    "ext": img.ext or "png",
+                    "size": (w_px, h_px),
+                }
+                info_lines.append(f"[{img_id}] (슬라이드 {s_idx}, {w_px}x{h_px}px)")
+            except Exception:
+                continue
+    PPTX_MEDIA_CACHE[source_file_id] = media_map
+    return info_lines
+
+
+def iter_shape_paragraphs(shapes, seen_p):
     for shape in shapes:
         if getattr(shape, "has_text_frame", False):
             for p in shape.text_frame.paragraphs:
-                if p.text.strip():
+                pid = id(p._p)
+                if pid not in seen_p and p.text.strip():
+                    seen_p.add(pid)
                     yield "text", p
         if getattr(shape, "has_table", False):
             for row in shape.table.rows:
                 for cell in row.cells:
+                    if getattr(cell, "is_spanned", False):
+                        continue
                     for p in cell.text_frame.paragraphs:
-                        if p.text.strip():
+                        pid = id(p._p)
+                        if pid not in seen_p and p.text.strip():
+                            seen_p.add(pid)
                             yield "table", p
+        if getattr(shape, "has_chart", False):
+            try:
+                chart = shape.chart
+                if chart.has_title and chart.chart_title.has_text_frame:
+                    for p in chart.chart_title.text_frame.paragraphs:
+                        pid = id(p._p)
+                        if pid not in seen_p and p.text.strip():
+                            seen_p.add(pid)
+                            yield "chart", p
+            except Exception:
+                pass
         if hasattr(shape, "shapes"):
-            yield from iter_shape_paragraphs(shape.shapes)
+            yield from iter_shape_paragraphs(shape.shapes, seen_p)
 
 
 def iter_pptx_paragraphs(prs, max_slides=100):
+    seen_p = set()
     for s_idx, slide in enumerate(prs.slides, start=1):
         if s_idx > max_slides:
             break
         p_idx = 0
-        for kind, p in iter_shape_paragraphs(slide.shapes):
+        for kind, p in iter_shape_paragraphs(slide.shapes, seen_p):
             yield s_idx, f"S{s_idx}_P{p_idx}", kind, p
             p_idx += 1
         if slide.has_notes_slide and slide.notes_slide.notes_text_frame:
             for p in slide.notes_slide.notes_text_frame.paragraphs:
-                if p.text.strip():
+                pid = id(p._p)
+                if pid not in seen_p and p.text.strip():
+                    seen_p.add(pid)
                     yield s_idx, f"S{s_idx}_N{p_idx}", "note", p
                     p_idx += 1
 
 
-def replace_paragraph_text(p, new_text):
-    old_len = len(p.text.strip())
-    new_str = str(new_text if new_text is not None else "")
-    new_len = len(new_str.strip())
+def enable_parent_word_wrap(p):
+    try:
+        tx_body = p._p.getparent()
+        if tx_body is not None:
+            body_pr = tx_body.find("{http://schemas.openxmlformats.org/drawingml/2006/main}bodyPr")
+            if body_pr is not None:
+                body_pr.set("wrap", "square")
+    except Exception:
+        pass
 
+
+def replace_paragraph_text(p, new_text):
+    old_str = p.text.strip()
+    if new_text is None:
+        return
+    new_str = str(new_text)
+    if not new_str.strip() and old_str:
+        return
+
+    enable_parent_word_wrap(p)
     runs = list(p.runs)
     if runs:
-        main_idx = max(range(len(runs)), key=lambda i: len(runs[i].text))
+        main_idx = max(range(len(runs)), key=lambda i: len(runs[i].text.strip()))
+        main_run = runs[main_idx]
+        main_run.text = new_str
         for i, r in enumerate(runs):
-            r.text = new_str if i == main_idx else ""
-        if old_len > 0 and new_len > old_len * 1.35 and runs[main_idx].font.size is not None:
-            runs[main_idx].font.size = Pt(max(8.0, runs[main_idx].font.size.pt * 0.88))
+            if i != main_idx:
+                parent = r._r.getparent()
+                if parent is not None:
+                    parent.remove(r._r)
+        if len(old_str) > 0 and len(new_str.strip()) > len(old_str) * 1.3 and main_run.font.size is not None:
+            main_run.font.size = Pt(max(8.0, main_run.font.size.pt * 0.86))
     else:
-        p.text = new_str
+        p_xml = p._p
+        pPr = p_xml.pPr
+        for child in list(p_xml):
+            if child is not pPr:
+                p_xml.remove(child)
+        r = p.add_run()
+        r.text = new_str
 
 
 def build_translated_pptx_bytes(orig_bytes, translations):
@@ -172,8 +320,10 @@ def build_translated_pptx_bytes(orig_bytes, translations):
     replaced = 0
     for _, tid, _, p in targets:
         if tid in translations:
+            before = p.text
             replace_paragraph_text(p, translations[tid])
-            replaced += 1
+            if p.text != before or str(translations[tid]).strip():
+                replaced += 1
     print(f"[PPTX In-Place] 총 {len(targets)}문단 중 {replaced}문단 번역 치환 완료", flush=True)
     buf = io.BytesIO()
     prs.save(buf)
@@ -181,9 +331,6 @@ def build_translated_pptx_bytes(orig_bytes, translations):
     return buf
 
 
-# ==========================================
-# 2. 서버 직접 새 PPTX 생성 엔진 (python-pptx)
-# ==========================================
 def hex_to_rgb(hex_str, default="1F4E79"):
     cleaned = re.sub(r"[^0-9A-Fa-f]", "", str(hex_str or ""))
     if len(cleaned) != 6:
@@ -198,6 +345,45 @@ def set_run_font(run, size_pt, bold=False, color=RGBColor(30, 41, 59), font_name
     run.font.color.rgb = color
 
 
+def resolve_cached_image_bytes(img_id, source_file_id=None):
+    if not img_id:
+        return None
+    key = str(img_id).strip()
+    if source_file_id:
+        clean_id = re.sub(r"[^0-9a-fA-F]", "", str(source_file_id))
+        if clean_id in PPTX_MEDIA_CACHE and key in PPTX_MEDIA_CACHE[clean_id]:
+            return PPTX_MEDIA_CACHE[clean_id][key]["bytes"]
+    for media_map in PPTX_MEDIA_CACHE.values():
+        if key in media_map:
+            return media_map[key]["bytes"]
+    if key in UPLOAD_IMG_CACHE:
+        return UPLOAD_IMG_CACHE[key]
+    return None
+
+
+def add_fitted_picture(slide, img_bytes, box_left, box_top, box_w, box_h):
+    doc = fitz.open(stream=img_bytes)
+    try:
+        page = doc[0]
+        rect = page.rect
+        w_px, h_px = max(1.0, rect.width), max(1.0, rect.height)
+        fmt = (doc.metadata or {}).get("format", "").lower()
+        if fmt not in ("png", "jpeg", "jpg", "gif", "bmp", "tiff"):
+            pix = page.get_pixmap(matrix=fitz.Matrix(1.5, 1.5), alpha=False)
+            clean_bytes = pix.tobytes("png")
+        else:
+            clean_bytes = img_bytes
+    finally:
+        doc.close()
+
+    scale = min(box_w / w_px, box_h / h_px)
+    final_w = int(w_px * scale)
+    final_h = int(h_px * scale)
+    left = int(box_left + (box_w - final_w) / 2)
+    top = int(box_top + (box_h - final_h) / 2)
+    slide.shapes.add_picture(io.BytesIO(clean_bytes), left, top, width=final_w, height=final_h)
+
+
 def add_slide_header(slide, title_text, page_num, theme_rgb):
     bar = slide.shapes.add_shape(MSO_SHAPE.RECTANGLE, Inches(0), Inches(0), Inches(13.333), Inches(0.12))
     bar.fill.solid()
@@ -207,8 +393,7 @@ def add_slide_header(slide, title_text, page_num, theme_rgb):
     tbox = slide.shapes.add_textbox(Inches(0.6), Inches(0.32), Inches(11.3), Inches(0.65))
     tf = tbox.text_frame
     tf.word_wrap = True
-    p = tf.paragraphs[0]
-    run = p.add_run()
+    run = tf.paragraphs[0].add_run()
     run.text = str(title_text or "")
     set_run_font(run, 24, bold=True, color=theme_rgb)
 
@@ -244,10 +429,9 @@ def build_pptx_bytes(spec):
     prs.slide_height = Inches(7.5)
     blank_layout = prs.slide_layouts[6]
 
+    source_file_id = spec.get("source_file_id")
     theme_rgb = hex_to_rgb(spec.get("theme_color"), "1F4E79")
-    slides_spec = spec.get("slides") or []
-    if not slides_spec:
-        slides_spec = [{"layout": "title", "title": spec.get("title", "프레젠테이션"), "subtitle": ""}]
+    slides_spec = spec.get("slides") or [{"layout": "title", "title": spec.get("title", "프레젠테이션"), "subtitle": ""}]
 
     for idx, s in enumerate(slides_spec, start=1):
         slide = prs.slides.add_slide(blank_layout)
@@ -261,10 +445,19 @@ def build_pptx_bytes(spec):
         rows = s.get("rows") or []
         left_bullets = s.get("left_bullets") or []
         right_bullets = s.get("right_bullets") or []
+        image_id = s.get("image_id")
+        image_caption = s.get("image_caption", "")
+        images_list = s.get("images") or []
 
         if not layout:
-            if idx == 1 and not bullets and not rows and not left_bullets:
+            if idx == 1 and not bullets and not rows and not left_bullets and not image_id and not images_list:
                 layout = "title"
+            elif images_list:
+                layout = "image_grid"
+            elif image_id and bullets:
+                layout = "image_right"
+            elif image_id:
+                layout = "image_full"
             elif headers or rows:
                 layout = "table"
             elif left_bullets or right_bullets:
@@ -286,8 +479,7 @@ def build_pptx_bytes(spec):
             tbox = slide.shapes.add_textbox(Inches(1.3), Inches(2.25), Inches(11.0), Inches(1.6))
             tf = tbox.text_frame
             tf.word_wrap = True
-            p = tf.paragraphs[0]
-            r = p.add_run()
+            r = tf.paragraphs[0].add_run()
             r.text = str(title or "제목 없음")
             set_run_font(r, 38, bold=True, color=RGBColor(255, 255, 255))
 
@@ -295,8 +487,7 @@ def build_pptx_bytes(spec):
                 sbox = slide.shapes.add_textbox(Inches(1.3), Inches(4.0), Inches(11.0), Inches(1.2))
                 stf = sbox.text_frame
                 stf.word_wrap = True
-                sp = stf.paragraphs[0]
-                sr = sp.add_run()
+                sr = stf.paragraphs[0].add_run()
                 sr.text = str(subtitle)
                 set_run_font(sr, 18, color=RGBColor(219, 234, 254))
 
@@ -308,18 +499,15 @@ def build_pptx_bytes(spec):
                 top_y = Inches(2.25)
 
             col_count = len(headers) if headers else max((len(r) for r in rows), default=1)
-            all_table_rows = ([headers] if headers else []) + rows
-            max_display_rows = min(len(all_table_rows), 16)
-            all_table_rows = all_table_rows[:max_display_rows]
+            all_table_rows = (([headers] if headers else []) + rows)[:16]
 
-            if col_count > 0 and max_display_rows > 0:
+            if col_count > 0 and len(all_table_rows) > 0:
                 avail_h = Inches(6.85) - top_y
-                row_h = min(Inches(0.48), avail_h / max_display_rows)
-                table_shape = slide.shapes.add_table(
-                    max_display_rows, col_count, Inches(0.6), top_y, Inches(12.133), row_h * max_display_rows
-                )
-                tbl = table_shape.table
-                f_size = 12 if max_display_rows <= 10 else 10
+                row_h = min(Inches(0.48), avail_h / len(all_table_rows))
+                tbl = slide.shapes.add_table(
+                    len(all_table_rows), col_count, Inches(0.6), top_y, Inches(12.133), row_h * len(all_table_rows)
+                ).table
+                f_size = 12 if len(all_table_rows) <= 10 else 10
 
                 for r_i, row_vals in enumerate(all_table_rows):
                     is_hdr = bool(headers) and r_i == 0
@@ -332,12 +520,11 @@ def build_pptx_bytes(spec):
                         cp.alignment = PP_ALIGN.CENTER if is_hdr else PP_ALIGN.LEFT
                         cr = cp.add_run()
                         cr.text = str(val if val is not None else "")
+                        cell.fill.solid()
                         if is_hdr:
-                            cell.fill.solid()
                             cell.fill.fore_color.rgb = theme_rgb
                             set_run_font(cr, f_size, bold=True, color=RGBColor(255, 255, 255))
                         else:
-                            cell.fill.solid()
                             cell.fill.fore_color.rgb = RGBColor(248, 250, 252) if r_i % 2 == 1 else RGBColor(255, 255, 255)
                             set_run_font(cr, f_size, color=RGBColor(30, 41, 59))
 
@@ -354,16 +541,75 @@ def build_pptx_bytes(spec):
 
                 if c_title:
                     ct = slide.shapes.add_textbox(x_pos + Inches(0.25), Inches(1.48), Inches(5.38), Inches(0.45))
-                    cp = ct.text_frame.paragraphs[0]
-                    cr = cp.add_run()
+                    cr = ct.text_frame.paragraphs[0].add_run()
                     cr.text = str(c_title)
                     set_run_font(cr, 17, bold=True, color=theme_rgb)
 
                 if isinstance(c_bullets, str):
                     c_bullets = [x for x in c_bullets.splitlines() if x.strip()]
-                add_bullets_box(
-                    slide, c_bullets, x_pos + Inches(0.25), Inches(2.05), Inches(5.38), Inches(4.5), font_size=14
-                )
+                add_bullets_box(slide, c_bullets, x_pos + Inches(0.25), Inches(2.05), Inches(5.38), Inches(4.5), font_size=14)
+
+        elif layout in ("image_right", "image_left"):
+            add_slide_header(slide, title, idx, theme_rgb)
+            img_left = Inches(6.9) if layout == "image_right" else Inches(0.6)
+            txt_left = Inches(0.6) if layout == "image_right" else Inches(6.9)
+            if bullets:
+                add_bullets_box(slide, bullets, txt_left, Inches(1.35), Inches(5.8), Inches(5.3), font_size=15)
+            img_bytes = resolve_cached_image_bytes(image_id, source_file_id)
+            if img_bytes:
+                add_fitted_picture(slide, img_bytes, img_left, Inches(1.35), Inches(5.8), Inches(4.9))
+            if image_caption:
+                cbox = slide.shapes.add_textbox(img_left, Inches(6.35), Inches(5.8), Inches(0.45))
+                cp = cbox.text_frame.paragraphs[0]
+                cp.alignment = PP_ALIGN.CENTER
+                cr = cp.add_run()
+                cr.text = str(image_caption)
+                set_run_font(cr, 11, color=RGBColor(100, 116, 139))
+
+        elif layout == "image_full":
+            add_slide_header(slide, title, idx, theme_rgb)
+            img_bytes = resolve_cached_image_bytes(image_id, source_file_id)
+            if img_bytes:
+                add_fitted_picture(slide, img_bytes, Inches(0.8), Inches(1.25), Inches(11.733), Inches(5.2))
+            if image_caption or bullets:
+                cap = image_caption or " | ".join(str(b) for b in bullets[:2])
+                cbox = slide.shapes.add_textbox(Inches(0.8), Inches(6.55), Inches(11.733), Inches(0.4))
+                cp = cbox.text_frame.paragraphs[0]
+                cp.alignment = PP_ALIGN.CENTER
+                cr = cp.add_run()
+                cr.text = str(cap)
+                set_run_font(cr, 12, color=RGBColor(71, 85, 105))
+
+        elif layout == "image_grid":
+            add_slide_header(slide, title, idx, theme_rgb)
+            items = images_list[:4]
+            if len(items) == 1:
+                slots = [(Inches(1.0), Inches(1.3), Inches(11.333), Inches(5.1))]
+            elif len(items) == 2:
+                slots = [
+                    (Inches(0.6), Inches(1.4), Inches(5.85), Inches(4.8)),
+                    (Inches(6.88), Inches(1.4), Inches(5.85), Inches(4.8)),
+                ]
+            else:
+                slots = [
+                    (Inches(0.6), Inches(1.25), Inches(5.85), Inches(2.4)),
+                    (Inches(6.88), Inches(1.25), Inches(5.85), Inches(2.4)),
+                    (Inches(0.6), Inches(4.15), Inches(5.85), Inches(2.4)),
+                    (Inches(6.88), Inches(4.15), Inches(5.85), Inches(2.4)),
+                ]
+            for item, (lx, ty, bw, bh) in zip(items, slots):
+                iid = item.get("image_id") if isinstance(item, dict) else str(item)
+                icap = item.get("caption", "") if isinstance(item, dict) else ""
+                ibytes = resolve_cached_image_bytes(iid, source_file_id)
+                if ibytes:
+                    add_fitted_picture(slide, ibytes, lx, ty, bw, bh)
+                if icap:
+                    cbox = slide.shapes.add_textbox(lx, ty + bh + Inches(0.05), bw, Inches(0.35))
+                    cp = cbox.text_frame.paragraphs[0]
+                    cp.alignment = PP_ALIGN.CENTER
+                    cr = cp.add_run()
+                    cr.text = str(icap)
+                    set_run_font(cr, 11, color=RGBColor(71, 85, 105))
 
         else:
             add_slide_header(slide, title, idx, theme_rgb)
@@ -379,6 +625,230 @@ def build_pptx_bytes(spec):
     return buf
 
 
+def save_generated_deck_sync(spec):
+    if not HAS_PPTX:
+        raise RuntimeError("python-pptx가 설치되지 않았습니다.")
+
+    filename = str(spec.get("filename") or "presentation.pptx").strip()
+    if not filename.lower().endswith(".pptx"):
+        filename += ".pptx"
+
+    source_id = spec.get("source_file_id")
+    translations = spec.get("translations")
+    if source_id and isinstance(translations, dict):
+        orig_bytes = load_pptx_cache(source_id)
+        if not orig_bytes:
+            raise RuntimeError("원본 PPTX 세션 캐시가 만료되었습니다. 파일을 다시 첨부해 요청해 주세요.")
+        buf = build_translated_pptx_bytes(orig_bytes, translations)
+    else:
+        buf = build_pptx_bytes(spec)
+
+    pptx_bytes = buf.getvalue()
+    deck_id = uuid.uuid4().hex[:14]
+    deck_dir = os.path.join(PPTX_DECK_DIR, deck_id)
+    os.makedirs(deck_dir, exist_ok=True)
+
+    pptx_path = os.path.join(deck_dir, "output.pptx")
+    with open(pptx_path, "wb") as f:
+        f.write(pptx_bytes)
+
+    slide_count = 0
+    try:
+        png_list = render_pptx_to_images(pptx_bytes, max_slides=80, fmt="png", zoom=1.4)
+        slide_count = len(png_list)
+        for idx, png_bytes in enumerate(png_list, start=1):
+            with open(os.path.join(deck_dir, f"slide_{idx}.png"), "wb") as f:
+                f.write(png_bytes)
+    except Exception as re_err:
+        print(f"[Warning] Slide PNG preview render failed ({deck_id}): {re_err}", flush=True)
+        try:
+            prs = Presentation(io.BytesIO(pptx_bytes))
+            slide_count = len(prs.slides)
+        except Exception:
+            slide_count = 0
+
+    meta = {"deck_id": deck_id, "filename": filename, "slide_count": slide_count, "pptx_path": pptx_path}
+    with open(os.path.join(deck_dir, "meta.json"), "w", encoding="utf-8") as f:
+        json.dump(meta, f, ensure_ascii=False)
+    PPTX_DECK_CACHE[deck_id] = meta
+    print(f"[Deck Created] id={deck_id}, filename='{filename}', slides={slide_count}", flush=True)
+    return meta
+
+
+def load_deck_meta(deck_id):
+    clean_id = re.sub(r"[^0-9a-fA-F]", "", str(deck_id or ""))
+    if not clean_id:
+        return None
+    if clean_id in PPTX_DECK_CACHE:
+        return PPTX_DECK_CACHE[clean_id]
+    meta_path = os.path.join(PPTX_DECK_DIR, clean_id, "meta.json")
+    if os.path.isfile(meta_path):
+        with open(meta_path, "r", encoding="utf-8") as f:
+            meta = json.load(f)
+        PPTX_DECK_CACHE[clean_id] = meta
+        return meta
+    return None
+
+
+def parse_pptx_spec_json(raw_text):
+    cleaned = raw_text.strip()
+    cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"\s*```$", "", cleaned)
+    return json.loads(cleaned)
+
+
+@app.get("/download-pptx/{deck_id}")
+async def download_pptx_by_id(deck_id: str):
+    meta = load_deck_meta(deck_id)
+    if not meta or not os.path.isfile(meta["pptx_path"]):
+        return HTMLResponse(
+            status_code=404,
+            content="<html><body style='font-family:sans-serif;padding:40px;'><h3>⚠️ 파일이 만료되었거나 찾을 수 없습니다.</h3><p>채팅창에서 다시 생성을 요청해 주세요.</p></body></html>",
+        )
+    filename = meta["filename"]
+    safe_ascii = re.sub(r"[^A-Za-z0-9._-]", "_", filename) or "presentation.pptx"
+    if safe_ascii == ".pptx":
+        safe_ascii = "presentation.pptx"
+    with open(meta["pptx_path"], "rb") as f:
+        data = f.read()
+    return Response(
+        content=data,
+        media_type="application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        headers={
+            "Content-Disposition": f"attachment; filename=\"{safe_ascii}\"; filename*=UTF-8''{quote(filename)}",
+            "Cache-Control": "no-store",
+            "Access-Control-Allow-Origin": "*",
+        },
+    )
+
+
+@app.get("/preview/{deck_id}/slide/{slide_num}.png")
+async def get_preview_slide_png(deck_id: str, slide_num: int):
+    clean_id = re.sub(r"[^0-9a-fA-F]", "", str(deck_id or ""))
+    png_path = os.path.join(PPTX_DECK_DIR, clean_id, f"slide_{slide_num}.png")
+    if not os.path.isfile(png_path):
+        return Response(status_code=404, content=b"Slide image not found")
+    with open(png_path, "rb") as f:
+        data = f.read()
+    return Response(
+        content=data,
+        media_type="image/png",
+        headers={
+            "Cache-Control": "public, max-age=3600",
+            "Access-Control-Allow-Origin": "*",
+            "Cross-Origin-Resource-Policy": "cross-origin",
+        },
+    )
+
+
+@app.get("/preview/{deck_id}")
+async def preview_deck_page(deck_id: str):
+    meta = load_deck_meta(deck_id)
+    if not meta:
+        return HTMLResponse(
+            status_code=404,
+            content="<html><body style='font-family:sans-serif;padding:40px;'><h3>⚠️ 미리보기 세션이 만료되었습니다.</h3><p>채팅창에서 다시 생성을 요청해 주세요.</p></body></html>",
+        )
+    filename_esc = html_lib.escape(meta["filename"])
+    count = int(meta.get("slide_count") or 0)
+    slide_urls = [f"/preview/{meta['deck_id']}/slide/{i}.png" for i in range(1, count + 1)]
+    slides_json = json.dumps(slide_urls)
+    download_url = f"/download-pptx/{meta['deck_id']}"
+
+    html_content = f"""<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>{filename_esc} - PPTX 미리보기</title>
+<style>
+  * {{ box-sizing: border-box; }}
+  body {{ margin:0; font-family: 'Malgun Gothic', -apple-system, BlinkMacSystemFont, sans-serif; background:#0f172a; color:#f8fafc; }}
+  .topbar {{ display:flex; align-items:center; justify-content:space-between; gap:12px; padding:12px 24px; background:#1e293b; border-bottom:1px solid #334155; flex-wrap:wrap; }}
+  .title {{ font-size:16px; font-weight:700; display:flex; align-items:center; gap:10px; }}
+  .badge {{ font-size:12px; background:#334155; color:#cbd5e1; padding:3px 10px; border-radius:999px; }}
+  .actions {{ display:flex; align-items:center; gap:10px; }}
+  .btn {{ border:none; border-radius:8px; padding:9px 16px; font-size:14px; font-weight:600; cursor:pointer; text-decoration:none; display:inline-flex; align-items:center; gap:6px; }}
+  .btn-dl {{ background:#2563eb; color:#fff; }}
+  .btn-dl:hover {{ background:#1d4ed8; }}
+  .btn-sec {{ background:#334155; color:#f1f5f9; }}
+  .btn-sec:hover {{ background:#475569; }}
+  .stage {{ max-width:1180px; margin:24px auto; padding:0 20px; text-align:center; }}
+  .slide-frame {{ background:#1e293b; border:1px solid #334155; border-radius:12px; padding:12px; box-shadow:0 20px 45px rgba(0,0,0,0.45); }}
+  .slide-frame img {{ width:100%; max-height:76vh; object-fit:contain; border-radius:6px; background:#fff; }}
+  .nav {{ margin-top:16px; display:flex; justify-content:center; align-items:center; gap:16px; }}
+  .thumbs {{ display:grid; grid-template-columns:repeat(auto-fill, minmax(220px, 1fr)); gap:14px; margin-top:24px; text-align:left; }}
+  .thumb {{ background:#1e293b; border:2px solid transparent; border-radius:8px; padding:6px; cursor:pointer; }}
+  .thumb.active {{ border-color:#3b82f6; }}
+  .thumb img {{ width:100%; border-radius:4px; display:block; background:#fff; }}
+  .thumb span {{ display:block; font-size:12px; color:#94a3b8; margin-top:4px; text-align:center; }}
+  .empty {{ padding:60px; color:#94a3b8; }}
+</style>
+</head>
+<body>
+  <div class="topbar">
+    <div class="title">📊 {filename_esc} <span class="badge">총 {count}슬라이드</span></div>
+    <div class="actions">
+      <button class="btn btn-sec" onclick="toggleGrid()">⊞ 전체 보기</button>
+      <a class="btn btn-dl" href="{download_url}" download>⬇ PPTX 다운로드</a>
+    </div>
+  </div>
+  <div class="stage">
+    <div id="singleView">
+      <div class="slide-frame">
+        <img id="mainImg" src="" alt="슬라이드 미리보기">
+      </div>
+      <div class="nav">
+        <button class="btn btn-sec" onclick="prevSlide()">◀ 이전</button>
+        <span id="counter" style="font-size:15px;font-weight:600;">1 / {count}</span>
+        <button class="btn btn-sec" onclick="nextSlide()">다음 ▶</button>
+      </div>
+    </div>
+    <div id="gridView" class="thumbs" style="display:none;"></div>
+  </div>
+  <script>
+    const slides = {slides_json};
+    let idx = 0;
+    let isGrid = false;
+    const mainImg = document.getElementById('mainImg');
+    const counter = document.getElementById('counter');
+    const singleView = document.getElementById('singleView');
+    const gridView = document.getElementById('gridView');
+
+    function render() {{
+      if (!slides.length) {{
+        singleView.innerHTML = '<div class="empty">미리보기 이미지를 생성하지 못했습니다. 상단 [PPTX 다운로드] 버튼을 이용해 주세요.</div>';
+        return;
+      }}
+      mainImg.src = slides[idx];
+      counter.textContent = (idx + 1) + ' / ' + slides.length;
+      document.querySelectorAll('.thumb').forEach((el, i) => el.classList.toggle('active', i === idx));
+    }}
+    function prevSlide() {{ if (idx > 0) {{ idx--; render(); }} }}
+    function nextSlide() {{ if (idx < slides.length - 1) {{ idx++; render(); }} }}
+    function toggleGrid() {{
+      isGrid = !isGrid;
+      singleView.style.display = isGrid ? 'none' : 'block';
+      gridView.style.display = isGrid ? 'grid' : 'none';
+    }}
+    slides.forEach((url, i) => {{
+      const d = document.createElement('div');
+      d.className = 'thumb';
+      d.innerHTML = '<img src="' + url + '"><span>슬라이드 ' + (i + 1) + '</span>';
+      d.onclick = () => {{ idx = i; isGrid = false; toggleGrid(); isGrid = false; singleView.style.display='block'; gridView.style.display='none'; render(); }};
+      gridView.appendChild(d);
+    }});
+    document.addEventListener('keydown', (e) => {{
+      if (e.key === 'ArrowLeft') prevSlide();
+      if (e.key === 'ArrowRight') nextSlide();
+    }});
+    render();
+  </script>
+</body>
+</html>"""
+    return HTMLResponse(content=html_content)
+
+
 @app.post("/generate-pptx")
 async def generate_pptx(request: Request):
     if not HAS_PPTX:
@@ -388,58 +858,28 @@ async def generate_pptx(request: Request):
         ctype = request.headers.get("content-type", "").lower()
         if "application/json" in ctype:
             spec = json.loads(raw_body.decode("utf-8"))
+        elif "multipart/form-data" in ctype:
+            m = re.search(rb'name="payload"\r?\n\r?\n(.*?)\r?\n--', raw_body, re.DOTALL)
+            if not m:
+                return JSONResponse(status_code=400, content={"error": "payload 데이터가 비어 있습니다. (multipart)"})
+            spec = json.loads(m.group(1).decode("utf-8"))
         else:
-            parsed_qs = parse_qs(raw_body.decode("utf-8"))
-            payload_str = parsed_qs.get("payload", [""])[0]
+            parsed_qs = parse_qs(raw_body.decode("utf-8"), keep_blank_values=True)
+            payload_str = parsed_qs.get("payload", [""])[0].strip()
             if not payload_str:
                 return JSONResponse(status_code=400, content={"error": "payload 데이터가 비어 있습니다."})
             spec = json.loads(payload_str)
 
-        filename = str(spec.get("filename") or "presentation.pptx").strip()
-        if not filename.lower().endswith(".pptx"):
-            filename += ".pptx"
-        safe_ascii = re.sub(r"[^A-Za-z0-9._-]", "_", filename) or "presentation.pptx"
-        if safe_ascii == ".pptx":
-            safe_ascii = "presentation.pptx"
-
-        source_id = spec.get("source_file_id")
-        translations = spec.get("translations")
-        if source_id and isinstance(translations, dict):
-            orig_bytes = load_pptx_cache(source_id)
-            if not orig_bytes:
-                return HTMLResponse(
-                    status_code=404,
-                    content=(
-                        "<html><body style='font-family:sans-serif;padding:40px;'>"
-                        "<h3>⚠️ 원본 PPTX 임시 세션이 만료되었습니다</h3>"
-                        "<p>서버 재배포 등으로 임시 캐시가 초기화되었습니다. 채팅창에서 한 번 더 생성 요청을 해주세요.</p>"
-                        "</body></html>"
-                    ),
-                )
-            buf = await asyncio.to_thread(build_translated_pptx_bytes, orig_bytes, translations)
-        else:
-            buf = await asyncio.to_thread(build_pptx_bytes, spec)
-
-        print(f"[PPTX Success] '{filename}' 생성 완료", flush=True)
-        return StreamingResponse(
-            buf,
-            media_type="application/vnd.openxmlformats-officedocument.presentationml.presentation",
-            headers={
-                "Content-Disposition": f"attachment; filename=\"{safe_ascii}\"; filename*=UTF-8''{quote(filename)}",
-                "Cache-Control": "no-store",
-            },
-        )
+        meta = await asyncio.to_thread(save_generated_deck_sync, spec)
+        return await download_pptx_by_id(meta["deck_id"])
     except Exception as e:
         print(f"[PPTX Error] {e}", flush=True)
         return HTMLResponse(
             status_code=400,
-            content=f"<html><body style='font-family:sans-serif;padding:40px;'><h3>⚠️ PPTX 생성 오류</h3><p>{e}</p></body></html>",
+            content=f"<html><body style='font-family:sans-serif;padding:40px;'><h3>⚠️ PPTX 생성 오류</h3><p>{html_lib.escape(str(e))}</p></body></html>",
         )
 
 
-# ==========================================
-# 3. PDF / 엑셀 / PPTX / Claude 스트리밍 프록시
-# ==========================================
 def decode_text_bytes(raw_bytes):
     for enc in ("utf-8-sig", "utf-8", "cp949", "euc-kr"):
         try:
@@ -581,37 +1021,76 @@ def convert_csv_base64_to_text(b64_str, filename="data.csv"):
         return f"⚠️ [파일 읽기 실패] '{filename}' 처리 중 오류: {e}"
 
 
-def convert_pptx_base64_to_text(b64_str, filename="presentation.pptx", max_slides=100):
+def convert_ppt_or_pptx_base64_to_parts(b64_str, filename="presentation.pptx", is_legacy_ppt=False, max_slides=100):
     if not HAS_PPTX:
-        return f"⚠️ [서버 설정 오류] python-pptx가 설치되지 않아 '{filename}'을(를) 읽을 수 없습니다."
+        return [{"type": "text", "text": f"⚠️ [서버 설정 오류] python-pptx가 설치되지 않아 '{filename}'을(를) 읽을 수 없습니다."}]
     try:
-        pptx_bytes = base64.b64decode(b64_str.strip())
+        raw_bytes = base64.b64decode(b64_str.strip())
+        if is_legacy_ppt or raw_bytes.startswith(b"\xd0\xcf\x11\xe0"):
+            try:
+                pptx_bytes = soffice_convert(raw_bytes, ".ppt", "pptx", timeout_sec=60)
+                print(f"[PPT -> PPTX] '{filename}' 서버 자동 변환 완료 ({len(pptx_bytes)} bytes)", flush=True)
+            except Exception as ce:
+                return [{"type": "text", "text": f"⚠️ [구형 .ppt 변환 실패] '{filename}' 처리 중 오류: {ce}"}]
+        else:
+            pptx_bytes = raw_bytes
+
         source_id = save_pptx_cache(pptx_bytes)
         prs = Presentation(io.BytesIO(pptx_bytes))
 
+        # 1) 내부 개별 이미지 추출 (재사용용 IMG_S... ID 부여)
+        img_info_lines = extract_pptx_images(prs, source_id, max_slides=max_slides)
+
+        # 2) 문단 추출 (병합 셀 중복 제거 적용)
         slides_map = {}
         for s_idx, tid, kind, p in iter_pptx_paragraphs(prs, max_slides=max_slides):
             slides_map.setdefault(s_idx, []).append(f"[{tid}] ({kind}) {p.text.strip()}")
 
         sections = []
-        for s_idx in range(1, min(len(prs.slides), max_slides) + 1):
+        total_slides = len(prs.slides)
+        for s_idx in range(1, min(total_slides, max_slides) + 1):
             lines = slides_map.get(s_idx, [])
             if lines:
                 sections.append(f"[슬라이드 {s_idx}]\n" + "\n".join(lines))
-        if len(prs.slides) > max_slides:
+        if total_slides > max_slides:
             sections.append(f"... (최대 {max_slides}슬라이드까지만 추출)")
 
-        print(f"[Magic Hook] PPTX '{filename}' (ID={source_id}, {len(prs.slides)}슬라이드) 캐싱 및 추출 완료", flush=True)
-        header_note = (
-            f"[첨부 PPTX: {filename} | SOURCE_FILE_ID: {source_id} | 총 {len(prs.slides)}슬라이드]\n"
-            f"※ 이 PPTX의 번역본/수정본 다운로드를 요청받으면 새 슬라이드를 만들지 말고, "
-            f"pptData에 \"source_file_id\": \"{source_id}\" 와 \"translations\": {{\"S1_P0\": \"번역된 문장\", ...}} 만 담아 "
-            f"/generate-pptx 로 전송하십시오. (원본의 모든 이미지·로고·도형·레이아웃이 100% 유지됩니다.)"
+        img_section = (
+            "[추출된 내부 이미지 목록 - 새 PPT 제작 시 image_id로 재사용 가능]\n" + "\n".join(img_info_lines)
+            if img_info_lines else "[추출된 내부 이미지 없음]"
         )
-        return header_note + "\n\n" + ("\n\n".join(sections) if sections else "(텍스트가 없는 슬라이드)")
+
+        header_note = (
+            f"[첨부 PPT: {filename} | SOURCE_FILE_ID: {source_id} | 총 {total_slides}슬라이드]\n"
+            f"※ 이 PPT의 번역/수정본 다운로드를 요청받으면 반드시 <pptx_spec>{{\"filename\":\"번역본.pptx\",\"source_file_id\":\"{source_id}\",\"translations\":{{\"S1_P0\":\"번역문\",...}}}}</pptx_spec> 형식을 출력하십시오. (원본 이미지·로고·도형·서식이 100% 유지되며, 번역할 문단만 빠짐없이 포함하십시오.)\n"
+            f"※ 이 PPT의 이미지를 활용한 새 PPT 제작 요청 시에는 source_file_id(\"{source_id}\")와 아래 IMG_S... ID를 slides의 image_id에 지정하십시오."
+        )
+        full_text = header_note + "\n\n" + img_section + "\n\n" + ("\n\n".join(sections) if sections else "(텍스트가 없는 슬라이드)")
+        parts = [{"type": "text", "text": full_text}]
+
+        # 3) 슬라이드 시각 이미지 렌더링 (AI가 실제 사진/도표/레이아웃을 볼 수 있도록 첨부)
+        try:
+            vis_limit = min(total_slides, 25)
+            zoom = 1.25 if total_slides <= 12 else 0.95
+            slide_imgs = render_pptx_to_images(pptx_bytes, max_slides=vis_limit, fmt="jpeg", zoom=zoom, jpg_quality=80)
+            for s_i, img_bytes in enumerate(slide_imgs, start=1):
+                parts.append({"type": "text", "text": f"[슬라이드 {s_i} 시각 화면]"})
+                parts.append({
+                    "type": "image",
+                    "source": {
+                        "type": "base64",
+                        "media_type": "image/jpeg",
+                        "data": base64.b64encode(img_bytes).decode("utf-8"),
+                    },
+                })
+            print(f"[PPT Vision] '{filename}' (ID={source_id}) 텍스트+{len(img_info_lines)}이미지+{len(slide_imgs)}장 슬라이드렌더링 완료", flush=True)
+        except Exception as ve:
+            print(f"[Warning] PPT visual render failed ({filename}): {ve}", flush=True)
+
+        return parts
     except Exception as e:
-        print(f"[Error] PPTX convert failed ({filename}): {e}", flush=True)
-        return f"⚠️ [PPTX 읽기 실패] '{filename}' 파일이 암호화되었거나 손상되어 읽을 수 없습니다: {e}"
+        print(f"[Error] PPT/PPTX convert failed ({filename}): {e}", flush=True)
+        return [{"type": "text", "text": f"⚠️ [PPT 읽기 실패] '{filename}' 파일이 암호화되었거나 손상되어 읽을 수 없습니다: {e}"}]
 
 
 def extract_part_url_and_name(part, p_type):
@@ -632,6 +1111,30 @@ def extract_part_url_and_name(part, p_type):
     return "", fname
 
 
+def format_deck_markdown(meta):
+    deck_id = meta["deck_id"]
+    fname = meta["filename"]
+    scount = meta.get("slide_count", 0)
+    preview_url = f"{PUBLIC_BASE_URL}/preview/{deck_id}"
+    download_url = f"{PUBLIC_BASE_URL}/download-pptx/{deck_id}"
+
+    lines = [
+        "",
+        "---",
+        f"✅ **PPTX 생성이 완료되었습니다!** (`{fname}`, 총 {scount}슬라이드)",
+        "",
+        f"- 🖥️ **[슬라이드 전체 미리보기 열기]({preview_url})**",
+        f"- ⬇️ **[{fname} 바로 다운로드]({download_url})**",
+    ]
+    if scount >= 1:
+        lines.append("")
+        lines.append(f"![슬라이드 1 미리보기]({PUBLIC_BASE_URL}/preview/{deck_id}/slide/1.png)")
+        if scount > 1:
+            lines.append(f"*※ 전체 {scount}개 슬라이드는 위 [슬라이드 전체 미리보기 열기]에서 좌우 이동 및 전체 보기로 확인하실 수 있습니다.*")
+    lines.append("")
+    return "\n".join(lines)
+
+
 @app.post("/v1/chat/completions")
 @app.post("/chat/completions")
 @app.post("/v1/v1/chat/completions")
@@ -639,8 +1142,9 @@ async def chat_completions(request: Request):
     data = await request.json()
     messages = data.get("messages", [])
     stream = data.get("stream", True)
-    requested_model = data.get("model", "claude-sonnet-5-5")
-    req_max_tokens = min(max(int(data.get("max_tokens") or 16384), 1024), 65536)
+    requested_model = data.get("model", "ric-sonnet-5-5")
+    anthropic_model = "claude-sonnet-5-5"
+    req_max_tokens = min(max(int(data.get("max_tokens") or 32768), 1024), 65536)
 
     anthropic_messages = []
     system_prompt = ""
@@ -708,15 +1212,17 @@ async def chat_completions(request: Request):
                     continue
 
                 if "presentationml" in header or fname_lower.endswith((".pptx", ".ppsx", ".potx")):
-                    pptx_text = await asyncio.to_thread(convert_pptx_base64_to_text, b64_data, filename or "presentation.pptx")
-                    anthropic_content.append({"type": "text", "text": pptx_text})
+                    ppt_parts = await asyncio.to_thread(
+                        convert_ppt_or_pptx_base64_to_parts, b64_data, filename or "presentation.pptx", False
+                    )
+                    anthropic_content.extend(ppt_parts)
                     continue
 
-                if "ms-powerpoint" in header or fname_lower.endswith(".ppt"):
-                    anthropic_content.append({
-                        "type": "text",
-                        "text": f"⚠️ [구형 .ppt 안내] '{filename or 'file.ppt'}'은(는) 구형 파워포인트 형식입니다. PowerPoint에서 F12 → '.pptx' 또는 '.pdf'로 저장한 뒤 다시 올려주세요."
-                    })
+                if "powerpoint" in header or fname_lower.endswith(".ppt"):
+                    ppt_parts = await asyncio.to_thread(
+                        convert_ppt_or_pptx_base64_to_parts, b64_data, filename or "presentation.ppt", True
+                    )
+                    anthropic_content.extend(ppt_parts)
                     continue
 
                 if ("spreadsheetml" in header or fname_lower.endswith((".xlsx", ".xlsm")) or (
@@ -740,7 +1246,7 @@ async def chat_completions(request: Request):
                     continue
 
                 if not ("image/" in header or b64_data.startswith(("/9j/", "iVBOR", "R0lGOD", "UklGR"))):
-                    anthropic_content.append({"type": "text", "text": f"⚠️ [미지원 파일 형식] '{filename or 'unknown'}' 파일은 직접 지원되지 않습니다. (.pdf, .pptx, .xlsx, .xls, .csv, 이미지 지원)"})
+                    anthropic_content.append({"type": "text", "text": f"⚠️ [미지원 파일 형식] '{filename or 'unknown'}' 파일은 직접 지원되지 않습니다. (.pdf, .ppt, .pptx, .xlsx, .xls, .csv, 이미지 지원)"})
                     continue
 
                 mtype = "image/png"
@@ -750,6 +1256,13 @@ async def chat_completions(request: Request):
                     mtype = "image/webp"
                 elif "gif" in header or b64_data.startswith("R0lGOD"):
                     mtype = "image/gif"
+
+                try:
+                    raw_img = base64.b64decode(b64_data)
+                    up_id = save_upload_image_cache(raw_img)
+                    anthropic_content.append({"type": "text", "text": f"[첨부 이미지 ID: {up_id}]"})
+                except Exception:
+                    pass
                 anthropic_content.append({"type": "image", "source": {"type": "base64", "media_type": mtype, "data": b64_data}})
 
         if anthropic_content:
@@ -760,7 +1273,7 @@ async def chat_completions(request: Request):
 
     if stream:
         payload = {
-            "model": "claude-sonnet-5-5",
+            "model": anthropic_model,
             "messages": anthropic_messages,
             "max_tokens": req_max_tokens,
             "stream": True,
@@ -783,7 +1296,7 @@ async def chat_completions(request: Request):
             precheck_error = "⚠️ **[전송 불가]** 읽을 수 있는 질문이나 지원되는 첨부파일이 없습니다."
         elif image_count > MAX_IMAGES_PER_REQUEST:
             precheck_error = (
-                f"⚠️ **[이미지 수량 한도 초과]** 현재 대화방에 누적된 이미지/PDF 페이지가 **{image_count}장**으로 "
+                f"⚠️ **[이미지 수량 한도 초과]** 현재 대화방에 누적된 이미지/슬라이드/PDF 페이지가 **{image_count}장**으로 "
                 f"최대 허용치({MAX_IMAGES_PER_REQUEST}장)를 초과했습니다. **[새 채팅]**을 열어 파일을 나누어 올려주세요."
             )
         elif payload_mb > MAX_PAYLOAD_MB:
@@ -795,6 +1308,9 @@ async def chat_completions(request: Request):
         def make_chunk(delta, reason=None):
             return f"data: {json.dumps({'id': 'chatcmpl-proxy', 'object': 'chat.completion.chunk', 'created': created_time, 'model': requested_model, 'choices': [{'index': 0, 'delta': delta, 'finish_reason': reason}]})}\n\n"
 
+        OPEN_TAG = "<pptx_spec>"
+        CLOSE_TAG = "</pptx_spec>"
+
         async def real_stream_generator():
             yield make_chunk({"role": "assistant", "content": ""})
 
@@ -805,6 +1321,10 @@ async def chat_completions(request: Request):
                 return
 
             stop_reason = None
+            pending_buf = ""
+            spec_buf = ""
+            in_spec = False
+
             try:
                 async with http_client.stream("POST", "https://api.anthropic.com/v1/messages", json=payload, headers=headers) as resp:
                     if resp.status_code != 200:
@@ -826,13 +1346,76 @@ async def chat_completions(request: Request):
                             evt_type = evt.get("type")
                             if evt_type == "content_block_delta":
                                 delta = evt.get("delta", {})
-                                if delta.get("type") == "text_delta" and delta.get("text"):
-                                    yield make_chunk({"content": delta["text"]})
+                                text_piece = delta.get("text", "") if delta.get("type") == "text_delta" else ""
+                                if not text_piece:
+                                    continue
+
+                                if not in_spec:
+                                    pending_buf += text_piece
+                                    while True:
+                                        if OPEN_TAG in pending_buf:
+                                            before, after = pending_buf.split(OPEN_TAG, 1)
+                                            if before:
+                                                yield make_chunk({"content": before})
+                                            yield make_chunk({"content": "\n\n⏳ *PPTX 파일 및 슬라이드 미리보기를 생성하고 있습니다...*\n"})
+                                            in_spec = True
+                                            spec_buf = after
+                                            pending_buf = ""
+                                            if CLOSE_TAG in spec_buf:
+                                                spec_raw, rest = spec_buf.split(CLOSE_TAG, 1)
+                                                in_spec = False
+                                                spec_buf = ""
+                                                pending_buf = rest
+                                                try:
+                                                    spec_obj = parse_pptx_spec_json(spec_raw)
+                                                    meta = await asyncio.to_thread(save_generated_deck_sync, spec_obj)
+                                                    yield make_chunk({"content": format_deck_markdown(meta)})
+                                                except Exception as pe:
+                                                    print(f"[PPTX Spec Error] {pe} | raw={spec_raw[:400]}", flush=True)
+                                                    yield make_chunk({"content": f"\n\n⚠️ **[PPTX 생성 실패]** {pe}"})
+                                                continue
+                                            break
+                                        else:
+                                            # <pptx_spec> 부분 접두사만 대기시키고 나머지는 즉시 출력
+                                            hold = 0
+                                            for k in range(min(len(OPEN_TAG) - 1, len(pending_buf)), 0, -1):
+                                                if OPEN_TAG.startswith(pending_buf[-k:]):
+                                                    hold = k
+                                                    break
+                                            emit = pending_buf[:-hold] if hold else pending_buf
+                                            pending_buf = pending_buf[-hold:] if hold else ""
+                                            if emit:
+                                                yield make_chunk({"content": emit})
+                                            break
+                                else:
+                                    spec_buf += text_piece
+                                    if CLOSE_TAG in spec_buf:
+                                        spec_raw, rest = spec_buf.split(CLOSE_TAG, 1)
+                                        in_spec = False
+                                        spec_buf = ""
+                                        pending_buf = rest
+                                        try:
+                                            spec_obj = parse_pptx_spec_json(spec_raw)
+                                            meta = await asyncio.to_thread(save_generated_deck_sync, spec_obj)
+                                            yield make_chunk({"content": format_deck_markdown(meta)})
+                                        except Exception as pe:
+                                            print(f"[PPTX Spec Error] {pe} | raw={spec_raw[:400]}", flush=True)
+                                            yield make_chunk({"content": f"\n\n⚠️ **[PPTX 생성 실패]** {pe}"})
                             elif evt_type == "message_delta":
                                 stop_reason = evt.get("delta", {}).get("stop_reason") or stop_reason
                             elif evt_type == "error":
                                 err_obj = evt.get("error", {})
                                 yield make_chunk({"content": f"\n\n⚠️ **[AI 응답 중 오류 발생]** {err_obj.get('message', err_obj)}"})
+
+                        if pending_buf:
+                            yield make_chunk({"content": pending_buf})
+                        if in_spec and spec_buf:
+                            try:
+                                spec_obj = parse_pptx_spec_json(spec_buf)
+                                meta = await asyncio.to_thread(save_generated_deck_sync, spec_obj)
+                                yield make_chunk({"content": format_deck_markdown(meta)})
+                            except Exception as pe:
+                                yield make_chunk({"content": f"\n\n⚠️ **[PPTX 데이터 생성 중단]** 응답이 중간에 끊겨 PPTX를 완성하지 못했습니다. ({pe})"})
 
                         if stop_reason == "max_tokens":
                             yield make_chunk({"content": f"\n\n---\n⚠️ **[출력 한도 중단 안내]** 답변 길이가 최대치({req_max_tokens:,} 토큰)에 도달하여 중단되었습니다. **`이어서 작성해 줘`**라고 입력하시면 나머지 내용을 이어서 출력합니다."})
@@ -856,7 +1439,7 @@ async def chat_completions(request: Request):
         )
 
     payload = {
-        "model": "claude-sonnet-5-5",
+        "model": anthropic_model,
         "messages": anthropic_messages,
         "max_tokens": 128,
         "output_config": {"effort": "low"},
