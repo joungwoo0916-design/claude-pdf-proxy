@@ -1,10 +1,13 @@
 import asyncio
 import hashlib
 import hmac
+import html as html_lib
 import io
-import json
 import os
 import re
+import subprocess
+import tempfile
+import uuid
 from datetime import datetime, timedelta, timezone
 from html.parser import HTMLParser
 from urllib.parse import quote
@@ -12,7 +15,7 @@ from urllib.parse import quote
 import openpyxl
 from openpyxl.styles import Alignment, Font, PatternFill
 from fastapi import APIRouter, Request
-from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
+from fastapi.responses import HTMLResponse, JSONResponse, Response, StreamingResponse
 from pymongo import MongoClient
 
 router = APIRouter()
@@ -71,14 +74,12 @@ def parse_date_range(start_date, end_date):
     query = {}
     if start_date:
         try:
-            dt_s = datetime.strptime(start_date, "%Y-%m-%d").replace(tzinfo=KST).astimezone(timezone.utc)
-            query["$gte"] = dt_s
+            query["$gte"] = datetime.strptime(start_date, "%Y-%m-%d").replace(tzinfo=KST).astimezone(timezone.utc)
         except Exception:
             pass
     if end_date:
         try:
-            dt_e = (datetime.strptime(end_date, "%Y-%m-%d") + timedelta(days=1)).replace(tzinfo=KST).astimezone(timezone.utc)
-            query["$lt"] = dt_e
+            query["$lt"] = (datetime.strptime(end_date, "%Y-%m-%d") + timedelta(days=1)).replace(tzinfo=KST).astimezone(timezone.utc)
         except Exception:
             pass
     return query
@@ -101,10 +102,9 @@ def extract_message_text(msg):
     return ""
 
 
-def parse_artifacts_and_decks(text):
-    pptx_decks = []
-    seen_decks = set()
-    for m in re.finditer(r"https?://[^\s\)\"']+/preview/([0-9a-fA-F]+)", text):
+def parse_generated_files(text):
+    pptx_decks, seen_decks = [], set()
+    for m in re.finditer(r"https?://[^\s\)\"']+/(?:preview|download-pptx|download-pptx-pdf)/([0-9a-fA-F]+)", text):
         did = m.group(1)
         if did not in seen_decks:
             seen_decks.add(did)
@@ -112,21 +112,44 @@ def parse_artifacts_and_decks(text):
                 "deck_id": did,
                 "preview_url": f"/preview/{did}",
                 "download_url": f"/download-pptx/{did}",
+                "pdf_url": f"/download-pptx-pdf/{did}",
+            })
+
+    excel_files, seen_excels = [], set()
+    for m in re.finditer(r"https?://[^\s\)\"']+/(?:preview-excel|download-excel)/([0-9a-fA-F]+)", text):
+        fid = m.group(1)
+        if fid not in seen_excels:
+            seen_excels.add(fid)
+            excel_files.append({
+                "file_id": fid,
+                "preview_url": f"/preview-excel/{fid}",
+                "download_url": f"/download-excel/{fid}",
+            })
+
+    docx_files, seen_docx = [], set()
+    for m in re.finditer(r"https?://[^\s\)\"']+/(?:preview-docx|download-docx|download-docx-pdf)/([0-9a-fA-F]+)", text):
+        fid = m.group(1)
+        if fid not in seen_docx:
+            seen_docx.add(fid)
+            docx_files.append({
+                "file_id": fid,
+                "preview_url": f"/preview-docx/{fid}",
+                "download_url": f"/download-docx/{fid}",
+                "pdf_url": f"/download-docx-pdf/{fid}",
             })
 
     artifacts = []
     for idx, m in enumerate(re.finditer(r":::artifact\{([^}]*)\}(.*?):::", text, re.DOTALL)):
         attrs, body = m.group(1), m.group(2).strip()
         title_m = re.search(r'title="([^"]*)"', attrs)
-        id_m = re.search(r'identifier="([^"]*)"', attrs)
         artifacts.append({
             "index": idx,
-            "identifier": id_m.group(1) if id_m else f"artifact-{idx}",
             "title": title_m.group(1) if title_m else "결과물 미리보기",
             "html": body,
             "has_table": "<table" in body.lower(),
         })
-    return pptx_decks, artifacts
+
+    return pptx_decks, excel_files, docx_files, artifacts
 
 
 class AdminHTMLTableParser(HTMLParser):
@@ -163,10 +186,35 @@ class AdminHTMLTableParser(HTMLParser):
             self._table = None
 
 
+def html_to_pdf_bytes(html_body):
+    with tempfile.TemporaryDirectory() as tmpdir:
+        in_path = os.path.join(tmpdir, "doc.html")
+        profile_dir = os.path.join(tmpdir, f"lo_{uuid.uuid4().hex[:8]}")
+        with open(in_path, "w", encoding="utf-8") as f:
+            f.write(html_body)
+        cmd = [
+            "soffice",
+            "--headless",
+            "--norestore",
+            "--nolockcheck",
+            f"-env:UserInstallation=file://{profile_dir}",
+            "--convert-to",
+            "pdf",
+            "--outdir",
+            tmpdir,
+            in_path,
+        ]
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+        out_path = os.path.join(tmpdir, "doc.pdf")
+        if not os.path.isfile(out_path):
+            raise RuntimeError(f"PDF 변환 실패: {res.stderr or res.stdout}")
+        with open(out_path, "rb") as f:
+            return f.read()
+
+
 def load_admin_snapshot(start_date="", end_date="", dept="", user_id="", model="", search=""):
     db = get_db()
 
-    # 1) 사용자 및 부서 매핑 로드
     dept_docs = {d["userId"]: d.get("department", "미지정") for d in db["ric_user_departments"].find({})}
     dept_list_doc = db["ric_admin_settings"].find_one({"_id": "departments"})
     departments = dept_list_doc.get("items", []) if dept_list_doc else ["영업팀", "구매/소싱팀", "QA/기술팀", "물류/VMI팀", "관리/임원"]
@@ -182,7 +230,6 @@ def load_admin_snapshot(start_date="", end_date="", dept="", user_id="", model="
             "department": dept_docs.get(uid, "미지정"),
         }
 
-    # 2) 메시지 조회 (기간 필터)
     msg_query = {}
     date_q = parse_date_range(start_date, end_date)
     if date_q:
@@ -200,7 +247,6 @@ def load_admin_snapshot(start_date="", end_date="", dept="", user_id="", model="
         .sort("createdAt", 1)
     )
 
-    # 대화방 제목 매핑
     convo_ids = list({m.get("conversationId") for m in raw_msgs if m.get("conversationId")})
     convo_map = {}
     if convo_ids:
@@ -210,10 +256,9 @@ def load_admin_snapshot(start_date="", end_date="", dept="", user_id="", model="
         ):
             convo_map[c["conversationId"]] = c
 
-    # 대화별 그룹핑 및 통계 집계
     convo_groups = {}
     user_stats = {
-        uid: {**u, "questions": 0, "answers": 0, "files": 0, "tokens": 0, "errors": 0, "pptx_count": 0, "last_active": ""}
+        uid: {**u, "questions": 0, "answers": 0, "files": 0, "tokens": 0, "errors": 0, "generated_files": 0, "last_active": ""}
         for uid, u in users_map.items()
     }
     file_logs = []
@@ -224,7 +269,7 @@ def load_admin_snapshot(start_date="", end_date="", dept="", user_id="", model="
         uid = str(m.get("user") or "")
         u_info = users_map.get(uid, {"userId": uid, "name": uid[:8] or "알수없음", "email": "", "department": dept_docs.get(uid, "미지정")})
         if uid and uid not in user_stats:
-            user_stats[uid] = {**u_info, "questions": 0, "answers": 0, "files": 0, "tokens": 0, "errors": 0, "pptx_count": 0, "last_active": ""}
+            user_stats[uid] = {**u_info, "questions": 0, "answers": 0, "files": 0, "tokens": 0, "errors": 0, "generated_files": 0, "last_active": ""}
 
         u_dept = u_info.get("department", "미지정")
         if dept and u_dept != dept:
@@ -241,7 +286,11 @@ def load_admin_snapshot(start_date="", end_date="", dept="", user_id="", model="
         files = m.get("files") or []
         tok = int(m.get("tokenCount") or 0)
         is_err = bool(m.get("error")) or ("⚠️" in txt and not is_user)
-        pptx_decks, artifacts = parse_artifacts_and_decks(txt) if not is_user else ([], [])
+        if not is_user:
+            pptx_decks, excel_files, docx_files, artifacts = parse_generated_files(txt)
+        else:
+            pptx_decks, excel_files, docx_files, artifacts = [], [], [], []
+        gen_cnt = len(pptx_decks) + len(excel_files) + len(docx_files)
         kst_str = to_kst_str(m.get("createdAt"))
 
         if uid in user_stats:
@@ -254,7 +303,7 @@ def load_admin_snapshot(start_date="", end_date="", dept="", user_id="", model="
             st["tokens"] += tok
             if is_err:
                 st["errors"] += 1
-            st["pptx_count"] += len(pptx_decks)
+            st["generated_files"] += gen_cnt
             if kst_str and kst_str > st["last_active"]:
                 st["last_active"] = kst_str
 
@@ -291,7 +340,7 @@ def load_admin_snapshot(start_date="", end_date="", dept="", user_id="", model="
                 "model": m_model or c_meta.get("model", ""),
                 "updatedAt": kst_str,
                 "fileCount": 0,
-                "pptxCount": 0,
+                "genCount": 0,
                 "hasError": False,
                 "messages": [],
             }
@@ -299,7 +348,7 @@ def load_admin_snapshot(start_date="", end_date="", dept="", user_id="", model="
         if kst_str > cg["updatedAt"]:
             cg["updatedAt"] = kst_str
         cg["fileCount"] += len(files)
-        cg["pptxCount"] += len(pptx_decks)
+        cg["genCount"] += gen_cnt
         if is_err:
             cg["hasError"] = True
         cg["messages"].append({
@@ -313,6 +362,8 @@ def load_admin_snapshot(start_date="", end_date="", dept="", user_id="", model="
             "isError": is_err,
             "files": [{"filename": f.get("filename", "첨부파일"), "type": f.get("type", ""), "bytes": f.get("bytes", 0)} for f in files],
             "pptxDecks": pptx_decks,
+            "excelFiles": excel_files,
+            "docxFiles": docx_files,
             "artifacts": artifacts,
         })
 
@@ -327,20 +378,22 @@ def load_admin_snapshot(start_date="", end_date="", dept="", user_id="", model="
         ]
     conversations.sort(key=lambda x: x["updatedAt"], reverse=True)
 
-    # 부서별 요약
     dept_stats_map = {}
     for st in user_stats.values():
         dname = st["department"]
         if dept and dname != dept:
             continue
-        ds = dept_stats_map.setdefault(dname, {"department": dname, "members": 0, "questions": 0, "answers": 0, "files": 0, "tokens": 0, "errors": 0, "pptx_count": 0})
+        ds = dept_stats_map.setdefault(
+            dname,
+            {"department": dname, "members": 0, "questions": 0, "answers": 0, "files": 0, "tokens": 0, "errors": 0, "generated_files": 0},
+        )
         ds["members"] += 1
         ds["questions"] += st["questions"]
         ds["answers"] += st["answers"]
         ds["files"] += st["files"]
         ds["tokens"] += st["tokens"]
         ds["errors"] += st["errors"]
-        ds["pptx_count"] += st["pptx_count"]
+        ds["generated_files"] += st["generated_files"]
 
     active_users = [u for u in user_stats.values() if (not dept or u["department"] == dept)]
     active_users.sort(key=lambda x: x["questions"], reverse=True)
@@ -352,7 +405,7 @@ def load_admin_snapshot(start_date="", end_date="", dept="", user_id="", model="
         "total_files": len(file_logs),
         "total_errors": len(error_logs),
         "total_tokens": sum(u["tokens"] for u in active_users),
-        "total_pptx": sum(u["pptx_count"] for u in active_users),
+        "total_generated": sum(u["generated_files"] for u in active_users),
     }
 
     return {
@@ -495,6 +548,41 @@ async def admin_export_html_table(request: Request):
     )
 
 
+@router.post("/admin/api/export-answer-pdf")
+async def admin_export_answer_pdf(request: Request):
+    auth_err = require_auth(request)
+    if auth_err:
+        return auth_err
+    body = await request.json()
+    title = str(body.get("title") or "AI_답변_결과").strip()
+    raw_html = str(body.get("html") or "")
+    raw_text = str(body.get("text") or "")
+
+    if raw_html:
+        full_html = f"""<!DOCTYPE html><html lang="ko"><head><meta charset="utf-8">
+<style>body{{font-family:'Malgun Gothic','NanumGothic',sans-serif;font-size:12px;margin:20px;}}
+table{{border-collapse:collapse;width:100%;}}th,td{{border:1px solid #cbd5e1;padding:6px 8px;}}th{{background:#1F4E79;color:#fff;}}</style>
+</head><body>{raw_html}</body></html>"""
+    else:
+        esc_text = html_lib.escape(raw_text).replace("\n", "<br>")
+        full_html = f"""<!DOCTYPE html><html lang="ko"><head><meta charset="utf-8">
+<style>body{{font-family:'Malgun Gothic','NanumGothic',sans-serif;font-size:12px;line-height:1.6;margin:24px;}}
+h2{{color:#1F4E79;border-bottom:2px solid #1F4E79;padding-bottom:6px;}}</style>
+</head><body><h2>{html_lib.escape(title)}</h2><div>{esc_text}</div></body></html>"""
+
+    try:
+        pdf_bytes = await asyncio.to_thread(html_to_pdf_bytes, full_html)
+    except Exception as e:
+        return JSONResponse(status_code=500, content={"error": f"PDF 변환 오류: {e}"})
+
+    fname = f"{re.sub(r'[^A-Za-z0-9가-힣._-]', '_', title)}.pdf"
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={"Content-Disposition": f"attachment; filename=\"answer.pdf\"; filename*=UTF-8''{quote(fname)}"},
+    )
+
+
 @router.get("/admin/api/export-excel")
 async def admin_export_excel(
     request: Request,
@@ -526,28 +614,26 @@ async def admin_export_excel(
                 c.alignment = Alignment(horizontal="center", vertical="center")
                 ws.column_dimensions[c.column_letter].width = w
 
-        # Sheet 1: 부서/사용자 요약
         ws1 = wb.active
         ws1.title = "부서_사용자_요약"
-        style_header(ws1, ["부서", "사용자명", "이메일", "질문 수", "답변 수", "첨부파일 수", "PPT 생성 수", "토큰 합계", "에러 건수", "최근 활동(KST)"],
+        style_header(ws1, ["부서", "사용자명", "이메일", "질문 수", "답변 수", "첨부파일 수", "생성파일 수", "토큰 합계", "에러 건수", "최근 활동(KST)"],
                      [16, 18, 28, 12, 12, 14, 14, 15, 12, 20])
         for u in snap["user_stats"]:
-            ws1.append([u["department"], u["name"], u["email"], u["questions"], u["answers"], u["files"], u["pptx_count"], u["tokens"], u["errors"], u["last_active"]])
+            ws1.append([u["department"], u["name"], u["email"], u["questions"], u["answers"], u["files"], u["generated_files"], u["tokens"], u["errors"], u["last_active"]])
 
-        # Sheet 2: 상세 질의응답
         ws2 = wb.create_sheet("상세_질의응답_이력")
-        style_header(ws2, ["시간(KST)", "부서", "사용자", "대화 제목", "구분", "모델", "내용(요약)", "첨부파일", "PPT생성", "에러여부", "토큰"],
+        style_header(ws2, ["시간(KST)", "부서", "사용자", "대화 제목", "구분", "모델", "내용(요약)", "첨부파일", "생성파일", "에러여부", "토큰"],
                      [18, 14, 16, 26, 10, 18, 55, 28, 10, 10, 12])
         for c in snap["conversations"]:
             for m in c["messages"]:
                 f_names = ", ".join(f["filename"] for f in m["files"])
+                gen_n = len(m["pptxDecks"]) + len(m["excelFiles"]) + len(m["docxFiles"])
                 ws2.append([
                     m["time"], c["department"], c["userName"], c["title"],
                     "질문" if m["isUser"] else "답변", m["model"], m["text"][:3000],
-                    f_names, len(m["pptxDecks"]), "Y" if m["isError"] else "", m["tokens"],
+                    f_names, gen_n, "Y" if m["isError"] else "", m["tokens"],
                 ])
 
-        # Sheet 3: 파일 및 에러 이력
         ws3 = wb.create_sheet("파일업로드_에러이력")
         style_header(ws3, ["구분", "시간(KST)", "부서", "사용자", "파일명/모델", "유형/상세", "크기(KB)"],
                      [12, 18, 14, 16, 30, 50, 12])
@@ -582,7 +668,7 @@ async def admin_page(request: Request):
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>(주)래전드산업(RIC) AI 관리자 대시보드</title>
 <style>
-  :root { --bg:#f1f5f9; --card:#ffffff; --navy:#1e3a5f; --blue:#2563eb; --text:#0f172a; --muted:#64748b; --border:#e2e8f0; --red:#dc2626; --green:#16a34a; }
+  :root { --bg:#f1f5f9; --card:#ffffff; --navy:#1e3a5f; --blue:#2563eb; --text:#0f172a; --muted:#64748b; --border:#e2e8f0; --red:#dc2626; --green:#15803d; }
   * { box-sizing:border-box; }
   body { margin:0; font-family:'Malgun Gothic', -apple-system, BlinkMacSystemFont, sans-serif; background:var(--bg); color:var(--text); }
   .login-wrap { min-height:100vh; display:flex; align-items:center; justify-content:center; padding:20px; }
@@ -592,9 +678,8 @@ async def admin_page(request: Request):
   input, select { padding:9px 12px; border:1px solid #cbd5e1; border-radius:8px; font-size:14px; background:#fff; }
   .btn { border:none; border-radius:8px; padding:9px 15px; font-size:13px; font-weight:600; cursor:pointer; display:inline-flex; align-items:center; gap:6px; text-decoration:none; }
   .btn-primary { background:var(--blue); color:#fff; }
-  .btn-primary:hover { background:#1d4ed8; }
-  .btn-green { background:#15803d; color:#fff; }
-  .btn-green:hover { background:#166534; }
+  .btn-green { background:var(--green); color:#fff; }
+  .btn-red { background:var(--red); color:#fff; }
   .btn-light { background:#e2e8f0; color:var(--text); }
   .btn-sm { padding:5px 10px; font-size:12px; }
   .topbar { background:var(--navy); color:#fff; padding:14px 24px; display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:12px; }
@@ -628,9 +713,7 @@ async def admin_page(request: Request):
   .msg.ai { background:#ffffff; border-left:4px solid var(--blue); }
   .msg-head { display:flex; justify-content:space-between; font-size:12px; color:var(--muted); margin-bottom:8px; }
   .msg-body { font-size:14px; line-height:1.6; white-space:pre-wrap; word-break:break-word; }
-  .msg-body table { margin:10px 0; border:1px solid #cbd5e1; }
-  .msg-body th, .msg-body td { border:1px solid #cbd5e1; padding:6px 10px; }
-  .attach-row { display:flex; flex-wrap:wrap; gap:8px; margin-top:10px; }
+  .attach-row { display:flex; flex-wrap:wrap; gap:8px; margin-top:10px; align-items:center; }
   .modal-bg { position:fixed; inset:0; background:rgba(15,23,42,0.65); display:none; align-items:center; justify-content:center; z-index:999; padding:20px; }
   .modal-box { background:#fff; border-radius:12px; width:100%; max-width:1100px; height:85vh; display:flex; flex-direction:column; overflow:hidden; }
   .modal-head { padding:12px 18px; background:var(--navy); color:#fff; display:flex; justify-content:space-between; align-items:center; }
@@ -644,7 +727,7 @@ async def admin_page(request: Request):
   <div class="login-card">
     <h2>🏢 (주)래전드산업(RIC)</h2>
     <p>AI 시스템 관리자 대시보드 로그인</p>
-    """ + ("""<p style="color:#dc2626;font-weight:700;">⚠️ 서버 환경변수 ADMIN_PASSWORD가 설정되지 않았습니다. Railway Variables에서 설정해 주세요.</p>""" if not has_pw else """
+    """ + ("""<p style="color:#dc2626;font-weight:700;">⚠️ 서버 환경변수 ADMIN_PASSWORD가 설정되지 않았습니다.</p>""" if not has_pw else """
     <input type="password" id="pwInput" placeholder="관리자 비밀번호 입력" style="width:100%;margin-bottom:12px;" onkeydown="if(event.key==='Enter')doLogin()">
     <button class="btn btn-primary" style="width:100%;justify-content:center;" onclick="doLogin()">로그인</button>
     <div id="loginErr" style="color:#dc2626;font-size:13px;margin-top:10px;"></div>
@@ -694,18 +777,18 @@ async function doLogin() {
     <div class="kpis" id="kpiBox"></div>
     <div class="card">
       <h3>🏢 부서별 사용량 요약</h3>
-      <table><thead><tr><th>부서</th><th>인원</th><th>질문 수</th><th>답변 수</th><th>첨부파일</th><th>PPT 생성</th><th>토큰 합계</th><th>에러</th></tr></thead><tbody id="deptStatsBody"></tbody></table>
+      <table><thead><tr><th>부서</th><th>인원</th><th>질문 수</th><th>답변 수</th><th>첨부파일</th><th>생성파일(PPT/엑셀/워드)</th><th>토큰 합계</th><th>에러</th></tr></thead><tbody id="deptStatsBody"></tbody></table>
     </div>
     <div class="card">
       <h3>👤 사용자별 사용량 및 부서 배정</h3>
-      <table><thead><tr><th>사용자</th><th>이메일</th><th>부서(즉시 변경)</th><th>질문 수</th><th>파일 수</th><th>PPT 생성</th><th>토큰</th><th>에러</th><th>최근 활동(KST)</th></tr></thead><tbody id="userStatsBody"></tbody></table>
+      <table><thead><tr><th>사용자</th><th>이메일</th><th>부서(즉시 변경)</th><th>질문 수</th><th>파일 수</th><th>생성파일</th><th>토큰</th><th>에러</th><th>최근 활동(KST)</th></tr></thead><tbody id="userStatsBody"></tbody></table>
     </div>
   </div>
 
   <div id="tabQA" class="tab-pane" style="display:none;">
     <div class="qa-grid">
       <div class="convo-list" id="convoList"></div>
-      <div class="convo-detail" id="convoDetail"><p style="color:#64748b;">왼쪽에서 대화를 선택하면 질문, 답변, 첨부파일 및 PPT/엑셀 미리보기를 확인할 수 있습니다.</p></div>
+      <div class="convo-detail" id="convoDetail"><p style="color:#64748b;">왼쪽에서 대화를 선택하면 질문, 답변 및 생성된 엑셀·PPTX·워드·PDF 결과물을 확인/다운로드할 수 있습니다.</p></div>
     </div>
   </div>
 
@@ -818,14 +901,14 @@ function renderOverview() {
     ['총 질문 수', s.total_questions],
     ['총 답변 수', s.total_answers],
     ['첨부파일 수', s.total_files],
-    ['PPTX 생성', s.total_pptx],
+    ['생성파일(PPT/엑셀/워드)', s.total_generated],
     ['총 토큰', s.total_tokens.toLocaleString()],
     ['에러/제한', s.total_errors],
   ];
   document.getElementById('kpiBox').innerHTML = items.map(([l,v]) => `<div class="kpi"><div class="lbl">${l}</div><div class="val">${v}</div></div>`).join('');
 
   document.getElementById('deptStatsBody').innerHTML = DATA.dept_stats.map(d => `
-    <tr><td><span class="badge">${esc(d.department)}</span></td><td>${d.members}명</td><td>${d.questions}</td><td>${d.answers}</td><td>${d.files}</td><td>${d.pptx_count}</td><td>${d.tokens.toLocaleString()}</td><td>${d.errors ? `<span class="badge badge-err">${d.errors}</span>` : 0}</td></tr>
+    <tr><td><span class="badge">${esc(d.department)}</span></td><td>${d.members}명</td><td>${d.questions}</td><td>${d.answers}</td><td>${d.files}</td><td>${d.generated_files}</td><td>${d.tokens.toLocaleString()}</td><td>${d.errors ? `<span class="badge badge-err">${d.errors}</span>` : 0}</td></tr>
   `).join('') || '<tr><td colspan="8">데이터가 없습니다.</td></tr>';
 
   const deptOpts = [...new Set([...DATA.departments, '미지정'])];
@@ -838,7 +921,7 @@ function renderOverview() {
           ${deptOpts.map(d => `<option value="${esc(d)}" ${d===u.department?'selected':''}>${esc(d)}</option>`).join('')}
         </select>
       </td>
-      <td>${u.questions}</td><td>${u.files}</td><td>${u.pptx_count}</td><td>${u.tokens.toLocaleString()}</td>
+      <td>${u.questions}</td><td>${u.files}</td><td>${u.generated_files}</td><td>${u.tokens.toLocaleString()}</td>
       <td>${u.errors ? `<span class="badge badge-err">${u.errors}</span>` : 0}</td>
       <td>${esc(u.last_active)}</td>
     </tr>
@@ -866,14 +949,14 @@ function renderConvoList() {
       <div style="font-size:11px;color:#64748b;display:flex;gap:6px;flex-wrap:wrap;">
         <span>${esc(c.model)}</span>
         ${c.fileCount ? `<span class="badge">📎 ${c.fileCount}</span>` : ''}
-        ${c.pptxCount ? `<span class="badge badge-ppt">📊 PPT ${c.pptxCount}</span>` : ''}
+        ${c.genCount ? `<span class="badge badge-ppt">📄 생성파일 ${c.genCount}</span>` : ''}
         ${c.hasError ? `<span class="badge badge-err">⚠️ 에러</span>` : ''}
       </div>
     </div>
   `).join('');
 }
 function cleanDisplayText(txt) {
-  return esc(txt).replace(/:::artifact\{[^}]*\}[\s\S]*?:::/g, '<div style="color:#2563eb;font-weight:700;margin:8px 0;">[📊 아래 결과물 미리보기/다운로드 버튼을 이용해 주세요]</div>');
+  return esc(txt).replace(/:::artifact\{[^}]*\}[\s\S]*?:::/g, '<div style="color:#2563eb;font-weight:700;margin:8px 0;">[📊 아래 미리보기/다운로드 버튼으로 확인해 주세요]</div>');
 }
 function selectConvo(cid) {
   SELECTED_CID = cid;
@@ -894,13 +977,25 @@ function selectConvo(cid) {
         <div class="msg-body">${cleanDisplayText(m.text)}</div>
         ${m.files.length ? `<div class="attach-row">${m.files.map(f => `<span class="badge">📎 ${esc(f.filename)} (${Math.round((f.bytes||0)/1024)}KB)</span>`).join('')}</div>` : ''}
         ${m.pptxDecks.length ? `<div class="attach-row">${m.pptxDecks.map(d => `
-          <button class="btn btn-primary btn-sm" onclick="openIframeModal('📊 PPTX 미리보기', '${esc(d.preview_url)}')">🖥️ PPTX 슬라이드 미리보기</button>
+          <button class="btn btn-primary btn-sm" onclick="openIframeModal('📊 PPTX 미리보기', '${esc(d.preview_url)}')">🖥️ PPTX 미리보기</button>
           <a class="btn btn-green btn-sm" href="${esc(d.download_url)}" target="_blank">⬇️ PPTX 다운로드</a>
+          <a class="btn btn-red btn-sm" href="${esc(d.pdf_url)}" target="_blank">📕 PDF 다운로드</a>
+        `).join('')}</div>` : ''}
+        ${m.excelFiles.length ? `<div class="attach-row">${m.excelFiles.map(x => `
+          <button class="btn btn-primary btn-sm" onclick="openIframeModal('📊 엑셀 미리보기', '${esc(x.preview_url)}')">📊 엑셀 표 미리보기</button>
+          <a class="btn btn-green btn-sm" href="${esc(x.download_url)}" target="_blank">⬇️ 엑셀(.xlsx) 다운로드</a>
+        `).join('')}</div>` : ''}
+        ${m.docxFiles.length ? `<div class="attach-row">${m.docxFiles.map(w => `
+          <button class="btn btn-primary btn-sm" onclick="openIframeModal('📘 워드 미리보기', '${esc(w.preview_url)}')">🖥️ 워드 미리보기</button>
+          <a class="btn btn-green btn-sm" href="${esc(w.download_url)}" target="_blank">⬇️ 워드(.docx) 다운로드</a>
+          <a class="btn btn-red btn-sm" href="${esc(w.pdf_url)}" target="_blank">📕 PDF 다운로드</a>
         `).join('')}</div>` : ''}
         ${m.artifacts.length ? `<div class="attach-row">${m.artifacts.map((a, aIdx) => `
           <button class="btn btn-primary btn-sm" onclick="openArtifactModal('${esc(c.conversationId)}', ${idx}, ${aIdx})">📊 ${esc(a.title)} 미리보기</button>
           ${a.has_table ? `<button class="btn btn-green btn-sm" onclick="downloadArtifactExcel('${esc(c.conversationId)}', ${idx}, ${aIdx})">⬇️ 엑셀(.xlsx) 다운로드</button>` : ''}
+          <button class="btn btn-red btn-sm" onclick="downloadArtifactPdf('${esc(c.conversationId)}', ${idx}, ${aIdx})">📕 PDF 다운로드</button>
         `).join('')}</div>` : ''}
+        ${!m.isUser ? `<div class="attach-row"><button class="btn btn-light btn-sm" onclick="downloadAnswerPdf('${esc(c.conversationId)}', ${idx})">📕 이 답변 PDF 저장</button></div>` : ''}
       </div>
     `).join('')}
   `;
@@ -931,6 +1026,28 @@ async function downloadArtifactExcel(cid, mIdx, aIdx) {
   const a = document.createElement('a');
   a.href = URL.createObjectURL(blob);
   a.download = (art.title || 'export') + '.xlsx';
+  a.click();
+}
+async function downloadArtifactPdf(cid, mIdx, aIdx) {
+  const c = DATA.conversations.find(x => x.conversationId === cid);
+  const art = c.messages[mIdx].artifacts[aIdx];
+  const r = await fetch('/admin/api/export-answer-pdf', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({html:art.html, title:art.title})});
+  if (!r.ok) { const d = await r.json(); alert(d.error || 'PDF 변환 실패'); return; }
+  const blob = await r.blob();
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = (art.title || 'export') + '.pdf';
+  a.click();
+}
+async function downloadAnswerPdf(cid, mIdx) {
+  const c = DATA.conversations.find(x => x.conversationId === cid);
+  const msg = c.messages[mIdx];
+  const r = await fetch('/admin/api/export-answer-pdf', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({text:msg.text, title:c.title || 'AI_답변'})});
+  if (!r.ok) { const d = await r.json(); alert(d.error || 'PDF 변환 실패'); return; }
+  const blob = await r.blob();
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = (c.title || 'AI_답변') + '.pdf';
   a.click();
 }
 function closeModal() {
