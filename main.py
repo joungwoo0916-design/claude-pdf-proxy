@@ -14,12 +14,13 @@ from html.parser import HTMLParser
 from urllib.parse import parse_qs, quote
 import fitz
 import httpx
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import HTMLResponse, JSONResponse, Response, StreamingResponse
+from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 
 try:
     import openpyxl
+    import openpyxl.styles
 except ImportError:
     openpyxl = None
 
@@ -38,15 +39,32 @@ try:
 except ImportError:
     HAS_PPTX = False
 
+try:
+    import docx
+    from docx import Document
+    from docx.shared import Inches as DocxInches, Pt as DocxPt, RGBColor as DocxRGBColor
+    from docx.enum.text import WD_ALIGN_PARAGRAPH
+    from docx.enum.table import WD_TABLE_ALIGNMENT
+    from docx.oxml import parse_xml
+    from docx.oxml.ns import nsdecls
+    HAS_DOCX = True
+except ImportError:
+    HAS_DOCX = False
+
 app = FastAPI()
-from admin import router as admin_router
-app.include_router(admin_router)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+# 관리자 라우터 연동 (admin.py)
+try:
+    from admin import router as admin_router
+    app.include_router(admin_router)
+except ImportError:
+    print("[Warning] admin.py 모듈을 찾을 수 없습니다. /admin 비활성화", flush=True)
 
 ANTHROPIC_API_KEY = os.environ.get("ANTHROPIC_API_KEY", "").strip()
 CLAUDE_EFFORT = os.environ.get("CLAUDE_EFFORT", "low").strip().lower()
@@ -59,13 +77,19 @@ MAX_PAYLOAD_MB = 30.0
 
 PPTX_CACHE_DIR = "/tmp/pptx_cache"
 PPTX_DECK_DIR = "/tmp/pptx_decks"
+EXCEL_DECK_DIR = "/tmp/excel_decks"
+DOCX_DECK_DIR = "/tmp/docx_decks"
 os.makedirs(PPTX_CACHE_DIR, exist_ok=True)
 os.makedirs(PPTX_DECK_DIR, exist_ok=True)
+os.makedirs(EXCEL_DECK_DIR, exist_ok=True)
+os.makedirs(DOCX_DECK_DIR, exist_ok=True)
 
 PPTX_MEM_CACHE = {}
 PPTX_MEDIA_CACHE = {}   # {source_file_id: {img_id: {"bytes": b, "ext": "png", ...}}}
 UPLOAD_IMG_CACHE = {}   # {upload_img_id: bytes}
-PPTX_DECK_CACHE = {}    # {deck_id: {"filename": str, "slide_count": int, "pptx_path": str}}
+PPTX_DECK_CACHE = {}    # {deck_id: meta}
+EXCEL_DECK_CACHE = {}   # {file_id: meta}
+DOCX_DECK_CACHE = {}    # {file_id: meta}
 
 http_client = httpx.AsyncClient(
     timeout=httpx.Timeout(120.0, read=120.0),
@@ -677,7 +701,7 @@ def save_generated_deck_sync(spec):
     return meta
 
 
-def parse_pptx_spec_json(raw_text):
+def parse_spec_json(raw_text):
     cleaned = raw_text.strip()
     cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned, flags=re.IGNORECASE)
     cleaned = re.sub(r"\s*```$", "", cleaned)
@@ -719,7 +743,7 @@ async def translate_batch_with_claude(batch_dict, target_lang_name, sem):
         if resp.status_code != 200:
             raise RuntimeError(f"번역 API 오류 {resp.status_code}: {resp.text[:300]}")
         txt = "".join(p.get("text", "") for p in resp.json().get("content", []) if p.get("type") == "text")
-        return parse_pptx_spec_json(txt)
+        return parse_spec_json(txt)
 
 
 async def translate_pptx_in_batches(orig_bytes, target_lang="ko"):
@@ -768,6 +792,213 @@ async def save_translated_deck_async(spec):
     return await asyncio.to_thread(save_generated_deck_sync, full_spec)
 
 
+# ===== 엑셀(.xlsx) 생성 엔진 =====
+def build_excel_bytes(spec):
+    if not openpyxl:
+        raise RuntimeError("openpyxl이 설치되지 않았습니다.")
+    wb = openpyxl.Workbook()
+    wb.remove(wb.active)
+
+    sheets_spec = spec.get("sheets") or []
+    if not sheets_spec:
+        sheets_spec = [{"name": "Sheet1", "headers": spec.get("headers", []), "rows": spec.get("rows", [])}]
+
+    hdr_fill = openpyxl.styles.PatternFill("solid", fgColor="1F4E79")
+    hdr_font = openpyxl.styles.Font(bold=True, color="FFFFFF", size=11, name="맑은 고딕")
+    zebra_fill = openpyxl.styles.PatternFill("solid", fgColor="F8FAFC")
+    thin_border = openpyxl.styles.Border(
+        left=openpyxl.styles.Side(style="thin", color="CBD5E1"),
+        right=openpyxl.styles.Side(style="thin", color="CBD5E1"),
+        top=openpyxl.styles.Side(style="thin", color="CBD5E1"),
+        bottom=openpyxl.styles.Side(style="thin", color="CBD5E1"),
+    )
+
+    for s_info in sheets_spec:
+        s_name = re.sub(r"[\\/*?:\[\]]", "_", str(s_info.get("name") or "Sheet"))[:30]
+        ws = wb.create_sheet(title=s_name)
+        headers = s_info.get("headers") or []
+        rows = s_info.get("rows") or []
+
+        if headers:
+            ws.append(headers)
+            for c_i in range(1, len(headers) + 1):
+                c = ws.cell(row=1, column=c_i)
+                c.fill = hdr_fill
+                c.font = hdr_font
+                c.alignment = openpyxl.styles.Alignment(horizontal="center", vertical="center")
+                c.border = thin_border
+            ws.row_dimensions[1].height = 26
+
+        start_r = 2 if headers else 1
+        for r_offset, r_data in enumerate(rows):
+            r_idx = start_r + r_offset
+            row_vals = []
+            for v in r_data:
+                if isinstance(v, str) and not v.startswith("="):
+                    clean_v = v.replace(",", "").strip()
+                    try:
+                        v = int(clean_v) if clean_v.isdigit() else float(clean_v)
+                    except ValueError:
+                        pass
+                row_vals.append(v)
+            ws.append(row_vals)
+
+            is_zebra = (r_offset % 2 == 1)
+            for c_i, v in enumerate(row_vals, start=1):
+                c = ws.cell(row=r_idx, column=c_i)
+                c.border = thin_border
+                c.font = openpyxl.styles.Font(name="맑은 고딕", size=10)
+                if is_zebra:
+                    c.fill = zebra_fill
+                if isinstance(v, (int, float)):
+                    c.alignment = openpyxl.styles.Alignment(horizontal="right", vertical="center")
+                    c.number_format = "#,##0.00" if isinstance(v, float) else "#,##0"
+                elif isinstance(v, str) and v.startswith("="):
+                    c.alignment = openpyxl.styles.Alignment(horizontal="right", vertical="center")
+                else:
+                    c.alignment = openpyxl.styles.Alignment(vertical="center")
+
+        ws.freeze_panes = "A2" if headers else "A1"
+        for col in ws.columns:
+            max_len = max((len(str(c.value or "")) for c in col), default=8)
+            ws.column_dimensions[col[0].column_letter].width = min(max(max_len + 4, 12), 40)
+
+    buf = io.BytesIO()
+    wb.save(buf)
+    buf.seek(0)
+    return buf
+
+
+def save_generated_excel_sync(spec):
+    buf = build_excel_bytes(spec)
+    excel_bytes = buf.getvalue()
+    file_id = uuid.uuid4().hex[:14]
+    filename = str(spec.get("filename") or "data.xlsx").strip()
+    if not filename.lower().endswith(".xlsx"):
+        filename += ".xlsx"
+    path = os.path.join(EXCEL_DECK_DIR, f"{file_id}.xlsx")
+    with open(path, "wb") as f:
+        f.write(excel_bytes)
+    meta = {"file_id": file_id, "filename": filename, "path": path, "sheets": len(spec.get("sheets") or [1])}
+    EXCEL_DECK_CACHE[file_id] = meta
+    print(f"[Excel Created] id={file_id}, filename='{filename}'", flush=True)
+    return meta
+
+
+# ===== 워드(.docx) 생성 엔진 =====
+def build_docx_bytes(spec):
+    if not HAS_DOCX:
+        raise RuntimeError("python-docx가 설치되지 않았습니다.")
+    doc = Document()
+    for s in doc.sections:
+        s.top_margin = DocxInches(1.0)
+        s.bottom_margin = DocxInches(1.0)
+        s.left_margin = DocxInches(1.0)
+        s.right_margin = DocxInches(1.0)
+
+    navy = DocxRGBColor(31, 78, 121)
+    title_text = spec.get("title") or "업무 보고서"
+    tp = doc.add_paragraph()
+    tp.alignment = WD_ALIGN_PARAGRAPH.LEFT
+    trun = tp.add_run(title_text)
+    trun.font.name = "맑은 고딕"
+    trun.font.size = DocxPt(22)
+    trun.font.bold = True
+    trun.font.color.rgb = navy
+
+    subtitle = spec.get("subtitle") or ""
+    if subtitle:
+        sp = doc.add_paragraph()
+        srun = sp.add_run(subtitle)
+        srun.font.name = "맑은 고딕"
+        srun.font.size = DocxPt(11)
+        srun.font.color.rgb = DocxRGBColor(100, 116, 139)
+
+    doc.add_paragraph().paragraph_format.space_after = DocxPt(6)
+
+    for sec in spec.get("sections") or []:
+        h_text = sec.get("heading") or ""
+        if h_text:
+            hp = doc.add_paragraph()
+            hp.paragraph_format.space_before = DocxPt(12)
+            hp.paragraph_format.space_after = DocxPt(4)
+            hrun = hp.add_run(h_text)
+            hrun.font.name = "맑은 고딕"
+            hrun.font.size = DocxPt(14)
+            hrun.font.bold = True
+            hrun.font.color.rgb = navy
+
+        for p_text in sec.get("paragraphs") or []:
+            p = doc.add_paragraph()
+            p.paragraph_format.line_spacing = 1.25
+            p.paragraph_format.space_after = DocxPt(6)
+            prun = p.add_run(str(p_text))
+            prun.font.name = "맑은 고딕"
+            prun.font.size = DocxPt(10.5)
+
+        tbl_data = sec.get("table")
+        if tbl_data:
+            hdrs = tbl_data.get("headers") or []
+            rows = tbl_data.get("rows") or []
+            all_rows = ([hdrs] if hdrs else []) + rows
+            if all_rows:
+                tbl = doc.add_table(rows=len(all_rows), cols=len(all_rows[0]))
+                tbl.alignment = WD_TABLE_ALIGNMENT.CENTER
+                for r_idx, r_vals in enumerate(all_rows):
+                    is_hdr = (r_idx == 0 and bool(hdrs))
+                    for c_idx, val in enumerate(r_vals):
+                        cell = tbl.cell(r_idx, c_idx)
+                        cell.text = str(val if val is not None else "")
+                        cp = cell.paragraphs[0]
+                        if cp.runs:
+                            crun = cp.runs[0]
+                            crun.font.name = "맑은 고딕"
+                            crun.font.size = DocxPt(10 if not is_hdr else 10.5)
+                            crun.font.bold = is_hdr
+                        if is_hdr:
+                            shading = parse_xml(r'<w:shd {} w:fill="1F4E79"/>'.format(nsdecls('w')))
+                            cell._tc.get_or_add_tcPr().append(shading)
+                            if cp.runs:
+                                cp.runs[0].font.color.rgb = DocxRGBColor(255, 255, 255)
+
+    buf = io.BytesIO()
+    doc.save(buf)
+    buf.seek(0)
+    return buf
+
+
+def save_generated_docx_sync(spec):
+    buf = build_docx_bytes(spec)
+    docx_bytes = buf.getvalue()
+    file_id = uuid.uuid4().hex[:14]
+    filename = str(spec.get("filename") or "document.docx").strip()
+    if not filename.lower().endswith(".docx"):
+        filename += ".docx"
+
+    deck_dir = os.path.join(DOCX_DECK_DIR, file_id)
+    os.makedirs(deck_dir, exist_ok=True)
+    docx_path = os.path.join(deck_dir, "output.docx")
+    with open(docx_path, "wb") as f:
+        f.write(docx_bytes)
+
+    page_count = 1
+    try:
+        pdf_bytes = soffice_convert(docx_bytes, ".docx", "pdf", timeout_sec=60)
+        doc = fitz.open(stream=pdf_bytes, filetype="pdf")
+        page_count = len(doc)
+        pix = doc[0].get_pixmap(matrix=fitz.Matrix(1.4, 1.4), alpha=False)
+        with open(os.path.join(deck_dir, "page_1.png"), "wb") as f:
+            f.write(pix.tobytes("png"))
+        doc.close()
+    except Exception as e:
+        print(f"[Warning] DOCX preview render failed: {e}", flush=True)
+
+    meta = {"file_id": file_id, "filename": filename, "path": docx_path, "page_count": page_count}
+    DOCX_DECK_CACHE[file_id] = meta
+    print(f"[DOCX Created] id={file_id}, filename='{filename}', pages={page_count}", flush=True)
+    return meta
+
+
 def load_deck_meta(deck_id):
     clean_id = re.sub(r"[^0-9a-fA-F]", "", str(deck_id or ""))
     if not clean_id:
@@ -783,6 +1014,7 @@ def load_deck_meta(deck_id):
     return None
 
 
+# ===== 다운로드 및 미리보기 API =====
 @app.get("/download-pptx/{deck_id}")
 async def download_pptx_by_id(deck_id: str):
     meta = load_deck_meta(deck_id)
@@ -831,10 +1063,7 @@ async def get_preview_slide_png(deck_id: str, slide_num: int):
 async def preview_deck_page(deck_id: str):
     meta = load_deck_meta(deck_id)
     if not meta:
-        return HTMLResponse(
-            status_code=404,
-            content="<html><body style='font-family:sans-serif;padding:40px;'><h3>⚠️ 미리보기 세션이 만료되었습니다.</h3><p>채팅창에서 다시 생성을 요청해 주세요.</p></body></html>",
-        )
+        return HTMLResponse(status_code=404, content="<h3>미리보기 세션이 만료되었습니다.</h3>")
     filename_esc = html_lib.escape(meta["filename"])
     count = int(meta.get("slide_count") or 0)
     slide_urls = [f"/preview/{meta['deck_id']}/slide/{i}.png" for i in range(1, count + 1)]
@@ -849,16 +1078,13 @@ async def preview_deck_page(deck_id: str):
 <title>{filename_esc} - PPTX 미리보기</title>
 <style>
   * {{ box-sizing: border-box; }}
-  body {{ margin:0; font-family: 'Malgun Gothic', -apple-system, BlinkMacSystemFont, sans-serif; background:#0f172a; color:#f8fafc; }}
+  body {{ margin:0; font-family: 'Malgun Gothic', sans-serif; background:#0f172a; color:#f8fafc; }}
   .topbar {{ display:flex; align-items:center; justify-content:space-between; gap:12px; padding:12px 24px; background:#1e293b; border-bottom:1px solid #334155; flex-wrap:wrap; }}
-  .title {{ font-size:16px; font-weight:700; display:flex; align-items:center; gap:10px; }}
+  .title {{ font-size:16px; font-weight:700; }}
   .badge {{ font-size:12px; background:#334155; color:#cbd5e1; padding:3px 10px; border-radius:999px; }}
-  .actions {{ display:flex; align-items:center; gap:10px; }}
   .btn {{ border:none; border-radius:8px; padding:9px 16px; font-size:14px; font-weight:600; cursor:pointer; text-decoration:none; display:inline-flex; align-items:center; gap:6px; }}
   .btn-dl {{ background:#2563eb; color:#fff; }}
-  .btn-dl:hover {{ background:#1d4ed8; }}
   .btn-sec {{ background:#334155; color:#f1f5f9; }}
-  .btn-sec:hover {{ background:#475569; }}
   .stage {{ max-width:1180px; margin:24px auto; padding:0 20px; text-align:center; }}
   .slide-frame {{ background:#1e293b; border:1px solid #334155; border-radius:12px; padding:12px; box-shadow:0 20px 45px rgba(0,0,0,0.45); }}
   .slide-frame img {{ width:100%; max-height:76vh; object-fit:contain; border-radius:6px; background:#fff; }}
@@ -868,22 +1094,19 @@ async def preview_deck_page(deck_id: str):
   .thumb.active {{ border-color:#3b82f6; }}
   .thumb img {{ width:100%; border-radius:4px; display:block; background:#fff; }}
   .thumb span {{ display:block; font-size:12px; color:#94a3b8; margin-top:4px; text-align:center; }}
-  .empty {{ padding:60px; color:#94a3b8; }}
 </style>
 </head>
 <body>
   <div class="topbar">
     <div class="title">📊 {filename_esc} <span class="badge">총 {count}슬라이드</span></div>
-    <div class="actions">
+    <div style="display:flex;gap:10px;">
       <button class="btn btn-sec" onclick="toggleGrid()">⊞ 전체 보기</button>
       <a class="btn btn-dl" href="{download_url}" download>⬇ PPTX 다운로드</a>
     </div>
   </div>
   <div class="stage">
     <div id="singleView">
-      <div class="slide-frame">
-        <img id="mainImg" src="" alt="슬라이드 미리보기">
-      </div>
+      <div class="slide-frame"><img id="mainImg" src="" alt="슬라이드 미리보기"></div>
       <div class="nav">
         <button class="btn btn-sec" onclick="prevSlide()">◀ 이전</button>
         <span id="counter" style="font-size:15px;font-weight:600;">1 / {count}</span>
@@ -894,18 +1117,11 @@ async def preview_deck_page(deck_id: str):
   </div>
   <script>
     const slides = {slides_json};
-    let idx = 0;
-    let isGrid = false;
-    const mainImg = document.getElementById('mainImg');
-    const counter = document.getElementById('counter');
-    const singleView = document.getElementById('singleView');
-    const gridView = document.getElementById('gridView');
-
+    let idx = 0, isGrid = false;
+    const mainImg = document.getElementById('mainImg'), counter = document.getElementById('counter');
+    const singleView = document.getElementById('singleView'), gridView = document.getElementById('gridView');
     function render() {{
-      if (!slides.length) {{
-        singleView.innerHTML = '<div class="empty">미리보기 이미지를 생성하지 못했습니다. 상단 [PPTX 다운로드] 버튼을 이용해 주세요.</div>';
-        return;
-      }}
+      if (!slides.length) return;
       mainImg.src = slides[idx];
       counter.textContent = (idx + 1) + ' / ' + slides.length;
       document.querySelectorAll('.thumb').forEach((el, i) => el.classList.toggle('active', i === idx));
@@ -921,18 +1137,60 @@ async def preview_deck_page(deck_id: str):
       const d = document.createElement('div');
       d.className = 'thumb';
       d.innerHTML = '<img src="' + url + '"><span>슬라이드 ' + (i + 1) + '</span>';
-      d.onclick = () => {{ idx = i; isGrid = false; singleView.style.display='block'; gridView.style.display='none'; render(); }};
+      d.onclick = () => {{ idx = i; toggleGrid(); render(); }};
       gridView.appendChild(d);
-    }});
-    document.addEventListener('keydown', (e) => {{
-      if (e.key === 'ArrowLeft') prevSlide();
-      if (e.key === 'ArrowRight') nextSlide();
     }});
     render();
   </script>
 </body>
 </html>"""
     return HTMLResponse(content=html_content)
+
+
+@app.get("/download-excel/{file_id}")
+async def download_excel_by_id(file_id: str):
+    clean_id = re.sub(r"[^0-9a-fA-F]", "", str(file_id or ""))
+    meta = EXCEL_DECK_CACHE.get(clean_id)
+    path = meta["path"] if meta else os.path.join(EXCEL_DECK_DIR, f"{clean_id}.xlsx")
+    if not os.path.isfile(path):
+        return HTMLResponse(status_code=404, content="<h3>파일이 만료되었습니다. 다시 생성을 요청해 주세요.</h3>")
+    filename = (meta or {}).get("filename", "data.xlsx")
+    safe_ascii = re.sub(r"[^A-Za-z0-9._-]", "_", filename) or "data.xlsx"
+    with open(path, "rb") as f:
+        data = f.read()
+    return Response(
+        content=data,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": f"attachment; filename=\"{safe_ascii}\"; filename*=UTF-8''{quote(filename)}"},
+    )
+
+
+@app.get("/download-docx/{file_id}")
+async def download_docx_by_id(file_id: str):
+    clean_id = re.sub(r"[^0-9a-fA-F]", "", str(file_id or ""))
+    meta = DOCX_DECK_CACHE.get(clean_id)
+    path = meta["path"] if meta else os.path.join(DOCX_DECK_DIR, clean_id, "output.docx")
+    if not os.path.isfile(path):
+        return HTMLResponse(status_code=404, content="<h3>파일이 만료되었습니다. 다시 생성을 요청해 주세요.</h3>")
+    filename = (meta or {}).get("filename", "document.docx")
+    safe_ascii = re.sub(r"[^A-Za-z0-9._-]", "_", filename) or "document.docx"
+    with open(path, "rb") as f:
+        data = f.read()
+    return Response(
+        content=data,
+        media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        headers={"Content-Disposition": f"attachment; filename=\"{safe_ascii}\"; filename*=UTF-8''{quote(filename)}"},
+    )
+
+
+@app.get("/preview-docx/{file_id}/page/{page_num}.png")
+async def get_preview_docx_png(file_id: str, page_num: int):
+    clean_id = re.sub(r"[^0-9a-fA-F]", "", str(file_id or ""))
+    p = os.path.join(DOCX_DECK_DIR, clean_id, f"page_{page_num}.png")
+    if not os.path.isfile(p):
+        return Response(status_code=404, content=b"")
+    with open(p, "rb") as f:
+        return Response(content=f.read(), media_type="image/png")
 
 
 @app.post("/generate-pptx")
@@ -947,7 +1205,7 @@ async def generate_pptx(request: Request):
         elif "multipart/form-data" in ctype:
             m = re.search(rb'name="payload"\r?\n\r?\n(.*?)\r?\n--', raw_body, re.DOTALL)
             if not m:
-                return JSONResponse(status_code=400, content={"error": "payload 데이터가 비어 있습니다. (multipart)"})
+                return JSONResponse(status_code=400, content={"error": "payload 데이터가 비어 있습니다."})
             spec = json.loads(m.group(1).decode("utf-8"))
         else:
             parsed_qs = parse_qs(raw_body.decode("utf-8"), keep_blank_values=True)
@@ -963,10 +1221,7 @@ async def generate_pptx(request: Request):
         return await download_pptx_by_id(meta["deck_id"])
     except Exception as e:
         print(f"[PPTX Error] {e}", flush=True)
-        return HTMLResponse(
-            status_code=400,
-            content=f"<html><body style='font-family:sans-serif;padding:40px;'><h3>⚠️ PPTX 생성 오류</h3><p>{html_lib.escape(str(e))}</p></body></html>",
-        )
+        return HTMLResponse(status_code=400, content=f"<h3>PPTX 생성 오류: {html_lib.escape(str(e))}</h3>")
 
 
 def decode_text_bytes(raw_bytes):
@@ -981,19 +1236,17 @@ def decode_text_bytes(raw_bytes):
 def format_anthropic_http_error(status_code, raw_body):
     lower = raw_body.lower()
     if status_code == 413 or "request_too_large" in lower:
-        return "⚠️ **[오류 413 - 업로드 용량 초과]** 첨부된 파일/이미지 총 용량이 클로드 서버 허용치(32MB)를 초과했습니다. 파일 수나 페이지 수를 줄여 다시 올려주세요."
+        return "⚠️ **[오류 413 - 업로드 용량 초과]** 첨부된 파일/이미지 총 용량이 클로드 허용치(32MB)를 초과했습니다."
     if status_code == 400:
-        if "prompt is too long" in lower or "too many tokens" in lower or "context" in lower:
-            return "⚠️ **[오류 400 - 대화/파일 분량 초과]** 대화 내용과 첨부파일 분량이 허용 한도를 넘었습니다. **[새 채팅]**을 열어 파일을 나누어 올려주세요."
-        if "image" in lower and ("exceeds" in lower or "too many" in lower or "could not process" in lower):
-            return "⚠️ **[오류 400 - 이미지/도면 처리 제한]** 이미지 개수가 너무 많거나(최대 100장), 손상된 이미지/파일이 포함되어 있습니다."
+        if "prompt is too long" in lower or "too many tokens" in lower:
+            return "⚠️ **[오류 400 - 대화 분량 초과]** 허용 한도를 넘었습니다. **[새 채팅]**을 열어 진행해 주세요."
         return f"⚠️ **[오류 400 - 요청 형식 오류]** {raw_body}"
     if status_code in (401, 403):
-        return "⚠️ **[오류 401 - API 인증 실패]** 서버의 `ANTHROPIC_API_KEY`가 유효하지 않거나 권한이 없습니다. 관리자에게 문의하세요."
+        return "⚠️ **[오류 401 - API 인증 실패]** ANTHROPIC_API_KEY가 유효하지 않습니다."
     if status_code == 429:
-        return "⚠️ **[오류 429 - 사용량 한도 초과]** 단시간 내 요청이 너무 많습니다. 약 30초~1분 후 다시 시도해 주세요."
+        return "⚠️ **[오류 429 - 사용량 한도 초과]** 단시간 요청이 너무 많습니다. 30초 후 다시 시도해 주세요."
     if status_code in (500, 502, 503, 529):
-        return f"⚠️ **[오류 {status_code} - 클로드 본사 서버 혼잡]** Anthropic 서버가 일시적으로 불안정하거나 과부하 상태입니다. 잠시 후 다시 시도해 주세요."
+        return f"⚠️ **[오류 {status_code} - 클로드 서버 혼잡]** 본사 서버 과부하 상태입니다."
     return f"⚠️ **[클로드 API 오류 {status_code}]** {raw_body}"
 
 
@@ -1001,12 +1254,11 @@ def convert_pdf_base64_to_parts(b64_str, filename="document.pdf"):
     try:
         pdf_bytes = base64.b64decode(b64_str.strip())
         if not pdf_bytes.startswith(b"%PDF"):
-            return [{"type": "text", "text": f"⚠️ [파일 오류] '{filename}'은(는) 올바른 PDF 형식이 아닙니다."}]
+            return [{"type": "text", "text": f"⚠️ '{filename}'은 올바른 PDF 형식이 아닙니다."}]
         doc = fitz.open(stream=pdf_bytes, filetype="pdf")
         if doc.needs_pass and not doc.authenticate(""):
             doc.close()
-            return [{"type": "text", "text": f"⚠️ [암호화 오류] '{filename}' PDF는 열기 비밀번호가 잠겨 있어 읽을 수 없습니다. 비밀번호를 해제한 뒤 올려주세요."}]
-
+            return [{"type": "text", "text": f"⚠️ '{filename}' 암호가 걸려 있습니다."}]
         num_pages = len(doc)
         parts = []
         try:
@@ -1015,7 +1267,6 @@ def convert_pdf_base64_to_parts(b64_str, filename="document.pdf"):
                 if num_pages > 3 and len(page_text) >= 120:
                     parts.append({"type": "text", "text": f"[{filename} - {idx}p]\n{page_text}"})
                     continue
-
                 use_png = num_pages <= 2
                 zooms = (1.8, 1.4, 1.0) if use_png else (1.5, 1.2, 1.0)
                 for zoom in zooms:
@@ -1033,16 +1284,14 @@ def convert_pdf_base64_to_parts(b64_str, filename="document.pdf"):
                         break
         finally:
             doc.close()
-        print(f"[Fast PDF] '{filename}' {num_pages}p -> {len(parts)}블록 변환 완료", flush=True)
         return parts
     except Exception as e:
-        print(f"[Error] PDF convert failed ({filename}): {e}", flush=True)
-        return [{"type": "text", "text": f"⚠️ [PDF 읽기 실패] '{filename}' 처리 중 오류가 발생했습니다: {e}"}]
+        return [{"type": "text", "text": f"⚠️ [PDF 읽기 실패] {filename}: {e}"}]
 
 
 def convert_xlsx_base64_to_text(b64_str, filename="excel.xlsx", max_rows=500):
     if not openpyxl:
-        return f"⚠️ [서버 설정 오류] openpyxl이 설치되지 않아 '{filename}'을(를) 읽을 수 없습니다."
+        return f"⚠️ [서버 설정 오류] openpyxl 미설치 ({filename})"
     try:
         wb = openpyxl.load_workbook(io.BytesIO(base64.b64decode(b64_str.strip())), data_only=True, read_only=True)
         sections = []
@@ -1064,8 +1313,7 @@ def convert_xlsx_base64_to_text(b64_str, filename="excel.xlsx", max_rows=500):
             wb.close()
         return f"[첨부 엑셀: {filename}]\n" + ("\n\n".join(sections) if sections else "(빈 시트)")
     except Exception as e:
-        print(f"[Error] XLSX convert failed ({filename}): {e}", flush=True)
-        return f"⚠️ [엑셀 읽기 실패] '{filename}' 파일이 암호화되었거나 손상되어 읽을 수 없습니다: {e}"
+        return f"⚠️ [엑셀 읽기 실패] {filename}: {e}"
 
 
 def convert_xls_base64_to_text(b64_str, filename="excel.xls", max_rows=500):
@@ -1090,7 +1338,6 @@ def convert_xls_base64_to_text(b64_str, filename="excel.xls", max_rows=500):
                 return f"[첨부 엑셀: {filename}]\n" + ("\n\n".join(sections) if sections else "(빈 시트)")
             except Exception:
                 pass
-
         decoded = decode_text_bytes(raw)
         if any(tag in decoded[:1000].lower() for tag in ("<table", "<html", "<tr")):
             parser = SimpleHTMLTableParser()
@@ -1099,34 +1346,28 @@ def convert_xls_base64_to_text(b64_str, filename="excel.xls", max_rows=500):
             return f"[첨부 엑셀(HTML): {filename}]\n" + ("\n".join(rows) if rows else decoded[:15000])
         return f"[첨부 엑셀: {filename}]\n" + "\n".join(decoded.splitlines()[:max_rows])
     except Exception as e:
-        print(f"[Error] XLS convert failed ({filename}): {e}", flush=True)
-        return f"⚠️ [구형 엑셀 읽기 실패] '{filename}' 처리 중 오류가 발생했습니다: {e}"
+        return f"⚠️ [구형 엑셀 읽기 실패] {filename}: {e}"
 
 
 def convert_csv_base64_to_text(b64_str, filename="data.csv"):
     try:
         return f"[첨부 파일: {filename}]\n{decode_text_bytes(base64.b64decode(b64_str.strip()))}"
     except Exception as e:
-        return f"⚠️ [파일 읽기 실패] '{filename}' 처리 중 오류: {e}"
+        return f"⚠️ [파일 읽기 실패] {filename}: {e}"
 
 
 def convert_ppt_or_pptx_base64_to_parts(b64_str, filename="presentation.pptx", is_legacy_ppt=False, max_slides=100):
     if not HAS_PPTX:
-        return [{"type": "text", "text": f"⚠️ [서버 설정 오류] python-pptx가 설치되지 않아 '{filename}'을(를) 읽을 수 없습니다."}]
+        return [{"type": "text", "text": f"⚠️ [서버 설정 오류] python-pptx 미설치 ({filename})"}]
     try:
         raw_bytes = base64.b64decode(b64_str.strip())
         if is_legacy_ppt or raw_bytes.startswith(b"\xd0\xcf\x11\xe0"):
-            try:
-                pptx_bytes = soffice_convert(raw_bytes, ".ppt", "pptx", timeout_sec=60)
-                print(f"[PPT -> PPTX] '{filename}' 서버 자동 변환 완료 ({len(pptx_bytes)} bytes)", flush=True)
-            except Exception as ce:
-                return [{"type": "text", "text": f"⚠️ [구형 .ppt 변환 실패] '{filename}' 처리 중 오류: {ce}"}]
+            pptx_bytes = soffice_convert(raw_bytes, ".ppt", "pptx", timeout_sec=60)
         else:
             pptx_bytes = raw_bytes
 
         source_id = save_pptx_cache(pptx_bytes)
         prs = Presentation(io.BytesIO(pptx_bytes))
-
         img_info_lines = extract_pptx_images(prs, source_id, max_slides=max_slides)
 
         slides_map = {}
@@ -1151,10 +1392,10 @@ def convert_ppt_or_pptx_base64_to_parts(b64_str, filename="presentation.pptx", i
             f"[첨부 PPT: {filename} | SOURCE_FILE_ID: {source_id} | 총 {total_slides}슬라이드]\n"
             f"※ 이 PPT 전체의 번역본 다운로드를 요청받으면 문단을 직접 나열하지 말고 반드시 "
             f"<pptx_spec>{{\"action\":\"translate\",\"source_file_id\":\"{source_id}\",\"target_lang\":\"ko\",\"filename\":\"번역본.pptx\"}}</pptx_spec> 한 줄만 출력하십시오. "
-            f"(서버가 모든 슬라이드·표·텍스트박스를 100% 빠짐없이 번역하며 원본 이미지·서식을 그대로 유지합니다.)\n"
-            f"※ 일부 문구만 수정하거나 이미지를 활용한 새 PPT 제작 시에는 translations 또는 slides 방식을 사용하십시오."
+            f"(서버가 모든 슬라이드·표·텍스트박스를 100% 빠짐없이 분할 병렬 번역하며 원본 서식과 이미지를 유지합니다.)\n"
+            f"※ 특정 문구만 수정하거나 이미지를 활용한 새 PPT 제작 시에는 translations 또는 slides 방식을 사용하십시오."
         )
-        full_text = header_note + "\n\n" + img_section + "\n\n" + ("\n\n".join(sections) if sections else "(텍스트가 없는 슬라이드)")
+        full_text = header_note + "\n\n" + img_section + "\n\n" + ("\n\n".join(sections) if sections else "(텍스트 없음)")
         parts = [{"type": "text", "text": full_text}]
 
         try:
@@ -1165,20 +1406,14 @@ def convert_ppt_or_pptx_base64_to_parts(b64_str, filename="presentation.pptx", i
                 parts.append({"type": "text", "text": f"[슬라이드 {s_i} 시각 화면]"})
                 parts.append({
                     "type": "image",
-                    "source": {
-                        "type": "base64",
-                        "media_type": "image/jpeg",
-                        "data": base64.b64encode(img_bytes).decode("utf-8"),
-                    },
+                    "source": {"type": "base64", "media_type": "image/jpeg", "data": base64.b64encode(img_bytes).decode("utf-8")},
                 })
-            print(f"[PPT Vision] '{filename}' (ID={source_id}) 텍스트+{len(img_info_lines)}이미지+{len(slide_imgs)}장 슬라이드렌더링 완료", flush=True)
         except Exception as ve:
-            print(f"[Warning] PPT visual render failed ({filename}): {ve}", flush=True)
+            print(f"[Warning] PPT visual render failed: {ve}", flush=True)
 
         return parts
     except Exception as e:
-        print(f"[Error] PPT/PPTX convert failed ({filename}): {e}", flush=True)
-        return [{"type": "text", "text": f"⚠️ [PPT 읽기 실패] '{filename}' 파일이 암호화되었거나 손상되어 읽을 수 없습니다: {e}"}]
+        return [{"type": "text", "text": f"⚠️ [PPT 읽기 실패] {filename}: {e}"}]
 
 
 def extract_part_url_and_name(part, p_type):
@@ -1200,27 +1435,35 @@ def extract_part_url_and_name(part, p_type):
 
 
 def format_deck_markdown(meta):
-    deck_id = meta["deck_id"]
+    did = meta["deck_id"]
     fname = meta["filename"]
     scount = meta.get("slide_count", 0)
-    preview_url = f"{PUBLIC_BASE_URL}/preview/{deck_id}"
-    download_url = f"{PUBLIC_BASE_URL}/download-pptx/{deck_id}"
+    return (
+        f"\n\n---\n✅ **PPTX 생성이 완료되었습니다!** (`{fname}`, 총 {scount}슬라이드)\n\n"
+        f"- 🖥️ **[슬라이드 전체 미리보기 열기]({PUBLIC_BASE_URL}/preview/{did})**\n"
+        f"- ⬇️ **[{fname} 바로 다운로드]({PUBLIC_BASE_URL}/download-pptx/{did})**\n\n"
+        + (f"![슬라이드 1 미리보기]({PUBLIC_BASE_URL}/preview/{did}/slide/1.png)\n\n" if scount >= 1 else "")
+    )
 
-    lines = [
-        "",
-        "---",
-        f"✅ **PPTX 생성이 완료되었습니다!** (`{fname}`, 총 {scount}슬라이드)",
-        "",
-        f"- 🖥️ **[슬라이드 전체 미리보기 열기]({preview_url})**",
-        f"- ⬇️ **[{fname} 바로 다운로드]({download_url})**",
-    ]
-    if scount >= 1:
-        lines.append("")
-        lines.append(f"![슬라이드 1 미리보기]({PUBLIC_BASE_URL}/preview/{deck_id}/slide/1.png)")
-        if scount > 1:
-            lines.append(f"*※ 전체 {scount}개 슬라이드는 위 [슬라이드 전체 미리보기 열기]에서 좌우 이동 및 전체 보기로 확인하실 수 있습니다.*")
-    lines.append("")
-    return "\n".join(lines)
+
+def format_excel_markdown(meta):
+    fid = meta["file_id"]
+    fname = meta["filename"]
+    return (
+        f"\n\n---\n✅ **엑셀(.xlsx) 생성이 완료되었습니다!** (`{fname}`)\n\n"
+        f"- ⬇️ **[{fname} 바로 다운로드]({PUBLIC_BASE_URL}/download-excel/{fid})**\n\n"
+    )
+
+
+def format_docx_markdown(meta):
+    fid = meta["file_id"]
+    fname = meta["filename"]
+    pcount = meta.get("page_count", 1)
+    return (
+        f"\n\n---\n✅ **워드(.docx) 보고서 생성이 완료되었습니다!** (`{fname}`, 총 {pcount}p)\n\n"
+        f"- ⬇️ **[{fname} 바로 다운로드]({PUBLIC_BASE_URL}/download-docx/{fid})**\n\n"
+        f"![문서 1p 미리보기]({PUBLIC_BASE_URL}/preview-docx/{fid}/page/1.png)\n\n"
+    )
 
 
 @app.post("/v1/chat/completions")
@@ -1284,7 +1527,7 @@ async def chat_completions(request: Request):
                         header = f"data:{f_resp.headers.get('content-type', '')};"
                         b64_data = base64.b64encode(f_resp.content).decode("utf-8")
                     except Exception as fe:
-                        anthropic_content.append({"type": "text", "text": f"⚠️ [파일 다운로드 실패] '{filename or raw_url}' 불러오기 오류: {fe}"})
+                        anthropic_content.append({"type": "text", "text": f"⚠️ [다운로드 실패] '{filename}': {fe}"})
                         continue
                 elif "base64," in raw_url:
                     header, b64_data = raw_url.split("base64,", 1)
@@ -1334,7 +1577,7 @@ async def chat_completions(request: Request):
                     continue
 
                 if not ("image/" in header or b64_data.startswith(("/9j/", "iVBOR", "R0lGOD", "UklGR"))):
-                    anthropic_content.append({"type": "text", "text": f"⚠️ [미지원 파일 형식] '{filename or 'unknown'}' 파일은 직접 지원되지 않습니다. (.pdf, .ppt, .pptx, .xlsx, .xls, .csv, 이미지 지원)"})
+                    anthropic_content.append({"type": "text", "text": f"⚠️ [미지원 파일] '{filename}' (.pdf, .ppt, .pptx, .xlsx, .xls, .csv, 이미지 지원)"})
                     continue
 
                 mtype = "image/png"
@@ -1379,31 +1622,38 @@ async def chat_completions(request: Request):
         precheck_error = None
 
         if not ANTHROPIC_API_KEY:
-            precheck_error = "⚠️ **[서버 설정 오류]** `ANTHROPIC_API_KEY`가 비어 있습니다. Railway 환경변수를 확인하세요."
+            precheck_error = "⚠️ **[서버 설정 오류]** `ANTHROPIC_API_KEY`가 비어 있습니다."
         elif not anthropic_messages:
-            precheck_error = "⚠️ **[전송 불가]** 읽을 수 있는 질문이나 지원되는 첨부파일이 없습니다."
+            precheck_error = "⚠️ **[전송 불가]** 질문이나 첨부파일이 없습니다."
         elif image_count > MAX_IMAGES_PER_REQUEST:
-            precheck_error = (
-                f"⚠️ **[이미지 수량 한도 초과]** 현재 대화방에 누적된 이미지/슬라이드/PDF 페이지가 **{image_count}장**으로 "
-                f"최대 허용치({MAX_IMAGES_PER_REQUEST}장)를 초과했습니다. **[새 채팅]**을 열어 파일을 나누어 올려주세요."
-            )
+            precheck_error = f"⚠️ **[이미지 한도 초과]** 현재 {image_count}장 (최대 {MAX_IMAGES_PER_REQUEST}장). 새 채팅을 열어주세요."
         elif payload_mb > MAX_PAYLOAD_MB:
-            precheck_error = (
-                f"⚠️ **[전송 용량 한도 초과]** 현재 요청 데이터 크기가 **{payload_mb:.1f}MB**로 "
-                f"최대 허용치({MAX_PAYLOAD_MB:.0f}MB)를 초과했습니다. **[새 채팅]**을 열거나 파일 수/페이지 수를 줄여주세요."
-            )
+            precheck_error = f"⚠️ **[용량 한도 초과]** 현재 {payload_mb:.1f}MB (최대 {MAX_PAYLOAD_MB:.0f}MB)."
 
         def make_chunk(delta, reason=None):
             return f"data: {json.dumps({'id': 'chatcmpl-proxy', 'object': 'chat.completion.chunk', 'created': created_time, 'model': requested_model, 'choices': [{'index': 0, 'delta': delta, 'finish_reason': reason}]})}\n\n"
 
-        OPEN_TAG = "<pptx_spec>"
-        CLOSE_TAG = "</pptx_spec>"
+        TAG_MAP = {
+            "pptx": ("<pptx_spec>", "</pptx_spec>"),
+            "excel": ("<excel_spec>", "</excel_spec>"),
+            "docx": ("<docx_spec>", "</docx_spec>"),
+        }
 
-        async def handle_spec_execution(spec_raw):
-            spec_obj = parse_pptx_spec_json(spec_raw)
-            if spec_obj.get("action") == "translate" and spec_obj.get("source_file_id"):
-                return await save_translated_deck_async(spec_obj)
-            return await asyncio.to_thread(save_generated_deck_sync, spec_obj)
+        async def execute_spec_and_format(spec_type, raw_json_str):
+            spec_obj = parse_spec_json(raw_json_str)
+            if spec_type == "pptx":
+                if spec_obj.get("action") == "translate" and spec_obj.get("source_file_id"):
+                    meta = await save_translated_deck_async(spec_obj)
+                else:
+                    meta = await asyncio.to_thread(save_generated_deck_sync, spec_obj)
+                return format_deck_markdown(meta)
+            elif spec_type == "excel":
+                meta = await asyncio.to_thread(save_generated_excel_sync, spec_obj)
+                return format_excel_markdown(meta)
+            elif spec_type == "docx":
+                meta = await asyncio.to_thread(save_generated_docx_sync, spec_obj)
+                return format_docx_markdown(meta)
+            return ""
 
         async def real_stream_generator():
             yield make_chunk({"role": "assistant", "content": ""})
@@ -1417,13 +1667,12 @@ async def chat_completions(request: Request):
             stop_reason = None
             pending_buf = ""
             spec_buf = ""
-            in_spec = False
+            active_spec_type = None
 
             try:
                 async with http_client.stream("POST", "https://api.anthropic.com/v1/messages", json=payload, headers=headers) as resp:
                     if resp.status_code != 200:
                         err_raw = (await resp.aread()).decode("utf-8", errors="replace")
-                        print(f"[Anthropic Error {resp.status_code}] {err_raw}", flush=True)
                         yield make_chunk({"content": format_anthropic_http_error(resp.status_code, err_raw)})
                     else:
                         async for line in resp.aiter_lines():
@@ -1444,36 +1693,56 @@ async def chat_completions(request: Request):
                                 if not text_piece:
                                     continue
 
-                                if not in_spec:
+                                if active_spec_type is None:
                                     pending_buf += text_piece
                                     while True:
-                                        if OPEN_TAG in pending_buf:
-                                            before, after = pending_buf.split(OPEN_TAG, 1)
+                                        # 시작 태그 3종 검사
+                                        found_tag = None
+                                        found_pos = -1
+                                        for stype, (otag, _) in TAG_MAP.items():
+                                            pos = pending_buf.find(otag)
+                                            if pos != -1 and (found_pos == -1 or pos < found_pos):
+                                                found_pos = pos
+                                                found_tag = (stype, otag)
+
+                                        if found_tag:
+                                            stype, otag = found_tag
+                                            ctag = TAG_MAP[stype][1]
+                                            before = pending_buf[:found_pos]
+                                            after = pending_buf[found_pos + len(otag):]
                                             if before:
                                                 yield make_chunk({"content": before})
-                                            yield make_chunk({"content": "\n\n⏳ *PPTX 파일 및 슬라이드 미리보기를 생성하고 있습니다...*\n"})
-                                            in_spec = True
+
+                                            notice = {
+                                                "pptx": "\n\n⏳ *PPTX 파일 및 슬라이드 미리보기를 생성하고 있습니다...*\n",
+                                                "excel": "\n\n⏳ *엑셀(.xlsx) 수식 및 서식을 적용하여 생성하고 있습니다...*\n",
+                                                "docx": "\n\n⏳ *워드(.docx) 보고서 및 미리보기를 생성하고 있습니다...*\n",
+                                            }.get(stype, "\n\n⏳ *파일을 생성하고 있습니다...*\n")
+                                            yield make_chunk({"content": notice})
+
+                                            active_spec_type = stype
                                             spec_buf = after
                                             pending_buf = ""
-                                            if CLOSE_TAG in spec_buf:
-                                                spec_raw, rest = spec_buf.split(CLOSE_TAG, 1)
-                                                in_spec = False
+
+                                            if ctag in spec_buf:
+                                                spec_raw, rest = spec_buf.split(ctag, 1)
+                                                active_spec_type = None
                                                 spec_buf = ""
                                                 pending_buf = rest
                                                 try:
-                                                    meta = await handle_spec_execution(spec_raw)
-                                                    yield make_chunk({"content": format_deck_markdown(meta)})
+                                                    md_out = await execute_spec_and_format(stype, spec_raw)
+                                                    yield make_chunk({"content": md_out})
                                                 except Exception as pe:
-                                                    print(f"[PPTX Spec Error] {pe} | raw={spec_raw[:400]}", flush=True)
-                                                    yield make_chunk({"content": f"\n\n⚠️ **[PPTX 생성 실패]** {pe}"})
+                                                    yield make_chunk({"content": f"\n\n⚠️ **[파일 생성 실패]** {pe}"})
                                                 continue
                                             break
                                         else:
+                                            # 부분 매칭 방어
                                             hold = 0
-                                            for k in range(min(len(OPEN_TAG) - 1, len(pending_buf)), 0, -1):
-                                                if OPEN_TAG.startswith(pending_buf[-k:]):
-                                                    hold = k
-                                                    break
+                                            for _, (otag, _) in TAG_MAP.items():
+                                                for k in range(min(len(otag) - 1, len(pending_buf)), 0, -1):
+                                                    if otag.startswith(pending_buf[-k:]):
+                                                        hold = max(hold, k)
                                             emit = pending_buf[:-hold] if hold else pending_buf
                                             pending_buf = pending_buf[-hold:] if hold else ""
                                             if emit:
@@ -1481,62 +1750,59 @@ async def chat_completions(request: Request):
                                             break
                                 else:
                                     spec_buf += text_piece
-                                    if CLOSE_TAG in spec_buf:
-                                        spec_raw, rest = spec_buf.split(CLOSE_TAG, 1)
-                                        in_spec = False
+                                    ctag = TAG_MAP[active_spec_type][1]
+                                    if ctag in spec_buf:
+                                        spec_raw, rest = spec_buf.split(ctag, 1)
+                                        stype = active_spec_type
+                                        active_spec_type = None
                                         spec_buf = ""
                                         pending_buf = rest
                                         try:
-                                            meta = await handle_spec_execution(spec_raw)
-                                            yield make_chunk({"content": format_deck_markdown(meta)})
+                                            md_out = await execute_spec_and_format(stype, spec_raw)
+                                            yield make_chunk({"content": md_out})
                                         except Exception as pe:
-                                            print(f"[PPTX Spec Error] {pe} | raw={spec_raw[:400]}", flush=True)
-                                            yield make_chunk({"content": f"\n\n⚠️ **[PPTX 생성 실패]** {pe}"})
+                                            yield make_chunk({"content": f"\n\n⚠️ **[파일 생성 실패]** {pe}"})
+
                             elif evt_type == "message_delta":
                                 stop_reason = evt.get("delta", {}).get("stop_reason") or stop_reason
                             elif evt_type == "error":
                                 err_obj = evt.get("error", {})
-                                yield make_chunk({"content": f"\n\n⚠️ **[AI 응답 중 오류 발생]** {err_obj.get('message', err_obj)}"})
+                                yield make_chunk({"content": f"\n\n⚠️ **[AI 응답 오류]** {err_obj.get('message', err_obj)}"})
 
                         if pending_buf:
                             yield make_chunk({"content": pending_buf})
-                        if in_spec and spec_buf:
+                        if active_spec_type and spec_buf:
                             try:
-                                meta = await handle_spec_execution(spec_buf)
-                                yield make_chunk({"content": format_deck_markdown(meta)})
+                                md_out = await execute_spec_and_format(active_spec_type, spec_buf)
+                                yield make_chunk({"content": md_out})
                             except Exception as pe:
-                                yield make_chunk({"content": f"\n\n⚠️ **[PPTX 데이터 생성 중단]** 응답이 중간에 끊겨 PPTX를 완성하지 못했습니다. ({pe})"})
+                                yield make_chunk({"content": f"\n\n⚠️ **[생성 중단]** 응답이 끊겼습니다: {pe}"})
 
                         if stop_reason == "max_tokens":
-                            yield make_chunk({"content": f"\n\n---\n⚠️ **[출력 한도 중단 안내]** 답변 길이가 최대치({req_max_tokens:,} 토큰)에 도달하여 중단되었습니다. **`이어서 작성해 줘`**라고 입력하시면 나머지 내용을 이어서 출력합니다."})
+                            yield make_chunk({"content": f"\n\n---\n⚠️ **[출력 한도 중단 안내]** 답변 길이가 최대치({req_max_tokens:,} 토큰)에 도달했습니다. **`이어서 작성해 줘`**라고 입력하세요."})
                         elif stop_reason == "model_context_window_exceeded":
-                            yield make_chunk({"content": "\n\n---\n⚠️ **[컨텍스트 한도 중단 안내]** 대화 및 첨부파일 총량이 모델 한도를 초과하여 중단되었습니다. **[새 채팅]**을 열어 파일 수를 줄여 진행해 주세요."})
+                            yield make_chunk({"content": "\n\n---\n⚠️ **[컨텍스트 초과]** 새 채팅방을 열어주세요."})
                         elif stop_reason == "refusal":
-                            yield make_chunk({"content": "\n\n---\n⚠️ **[응답 중단 안내]** 안전/보안 정책 사유로 AI가 응답 생성을 중단했습니다."})
+                            yield make_chunk({"content": "\n\n---\n⚠️ **[응답 중단]** 보안 정책 사유로 중단되었습니다."})
 
             except httpx.TimeoutException:
-                yield make_chunk({"content": "\n\n⚠️ **[시간 초과 오류]** 파일 용량이 너무 크거나 서버 응답이 120초를 초과해 중단되었습니다. 첨부 파일 수를 줄여 다시 시도해 주세요."})
+                yield make_chunk({"content": "\n\n⚠️ **[시간 초과]** 응답이 120초를 초과했습니다."})
             except Exception as e:
-                yield make_chunk({"content": f"\n\n⚠️ **[프록시 연결 오류]** 처리 중 예기치 않은 오류가 발생했습니다: {e}"})
+                yield make_chunk({"content": f"\n\n⚠️ **[프록시 오류]** {e}"})
 
             yield make_chunk({}, "stop")
             yield "data: [DONE]\n\n"
 
         return StreamingResponse(
             real_stream_generator(),
-            headers={"Content-Type": "text/event-stream", "Cache-Control": "no-cache, no-transform", "Connection": "keep-alive", "X-Accel-Buffering": "no"},
+            headers={"Content-Type": "text/event-stream", "Cache-Control": "no-cache", "Connection": "keep-alive"},
             media_type="text/event-stream",
         )
 
-    payload = {
-        "model": anthropic_model,
-        "messages": anthropic_messages,
-        "max_tokens": 128,
-        "output_config": {"effort": "low"},
-    }
+    # 비스트리밍(타이틀 자동생성 등)
+    payload = {"model": anthropic_model, "messages": anthropic_messages, "max_tokens": 128, "output_config": {"effort": "low"}}
     if system_prompt:
         payload["system"] = system_prompt
-
     full_text = ""
     try:
         resp = await http_client.post("https://api.anthropic.com/v1/messages", json=payload, headers=headers)
@@ -1544,9 +1810,9 @@ async def chat_completions(request: Request):
             full_text = "".join(p.get("text", "") for p in resp.json().get("content", []) if p.get("type") == "text")
     except Exception:
         pass
-
     if not full_text.strip():
         full_text = first_user_text.replace("\n", " ").strip()[:20]
+
     return JSONResponse({
         "id": "chatcmpl-proxy",
         "object": "chat.completion",
