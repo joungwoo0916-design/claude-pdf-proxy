@@ -6,3 +6,4 @@ openpyxl
 xlrd
 python-pptx
 pymongo
+python-docx
