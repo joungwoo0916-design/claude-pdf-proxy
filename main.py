@@ -1801,8 +1801,8 @@ async def chat_completions(request: Request):
     headers = {"x-api-key": ANTHROPIC_API_KEY, "anthropic-version": "2023-06-01", "content-type": "application/json"}
     created_time = int(time.time())
 
-    if stream:
-         payload = {
+   if stream:
+        payload = {
             "model": anthropic_model,
             "messages": anthropic_messages,
             "max_tokens": req_max_tokens,
