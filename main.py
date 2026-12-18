@@ -794,6 +794,22 @@ async def save_translated_deck_async(spec):
 
 
 # ===== Google(Gemini) 실시간 검색 브릿지 =====
+def should_auto_web_search(query_text, has_attachments=False):
+    if has_attachments or not query_text:
+        return False
+    q = str(query_text).strip()
+    if len(q) > 300:
+        return False
+    ql = q.lower()
+    if any(w in ql for w in ("번역해", "번역 해")):
+        return False
+    keywords = (
+        "오늘", "금일", "최신", "실시간", "뉴스", "기사", "헤드라인",
+        "환율", "주가", "시세", "동향", "검색", "찾아", "알아봐", "단종", "날씨", "현재", "요즘", "최근"
+    )
+    return any(k in ql for k in keywords)
+
+
 async def fetch_google_search_context(query_text):
     if not GEMINI_API_KEY:
         return None, [], "⚠️ *(Google 검색 키 미설정으로 일반 AI 지식으로 답변합니다.)*"
@@ -1798,19 +1814,32 @@ async def chat_completions(request: Request):
             payload["system"] = system_prompt
 
         last_user_text = ""
+        last_has_attachment = False
         for m in reversed(anthropic_messages):
             if m.get("role") == "user":
+                parts_m = m.get("content", [])
+                last_has_attachment = any(
+                    isinstance(p, dict) and (
+                        p.get("type") != "text"
+                        or str(p.get("text", "")).startswith(("[첨부", "[슬라이드", "[추출"))
+                        or bool(re.match(r"^\[.+ - \d+p\]", str(p.get("text", ""))))
+                    )
+                    for p in parts_m
+                )
                 last_user_text = "\n".join(
-                    p.get("text", "") for p in m.get("content", [])
+                    p.get("text", "") for p in parts_m
                     if isinstance(p, dict) and p.get("type") == "text" and not str(p.get("text", "")).startswith("[")
                 ).strip()
                 break
 
         req_tools = data.get("tools") or []
-        wants_web_search = bool(data.get("web_search")) or any(
-            isinstance(t, dict) and (t.get("name") == "web_search" or t.get("function", {}).get("name") == "web_search")
+        ui_web_search = bool(data.get("web_search")) or any(
+            isinstance(t, dict) and ("search" in str(t.get("name") or t.get("function", {}).get("name") or "").lower())
             for t in req_tools
         )
+        auto_web_search = should_auto_web_search(last_user_text, last_has_attachment)
+        wants_web_search = ui_web_search or auto_web_search
+        print(f"[WebSearch Check] ui={ui_web_search}, auto={auto_web_search}, has_file={last_has_attachment}, q='{last_user_text[:40]}'", flush=True)
 
         image_count = sum(
             1 for m in anthropic_messages for p in m["content"]
@@ -1877,7 +1906,7 @@ async def chat_completions(request: Request):
                         last_msg = dict(new_msgs[-1])
                         last_msg["content"] = list(last_msg["content"]) + [{
                             "type": "text",
-                            "text": f"\n[참고용 Google 실시간 검색 결과 - 최신 정보가 필요한 부분에만 반영]\n{search_summary}",
+                            "text": f"\n[참고용 Google 실시간 검색 결과 - 최신 정보가 필요한 부분에만 적극 반영하여 답변하십시오]\n{search_summary}",
                         }]
                         new_msgs[-1] = last_msg
                         req_payload = {**payload, "messages": new_msgs}
