@@ -72,6 +72,9 @@ if CLAUDE_EFFORT not in ("low", "medium", "high"):
     CLAUDE_EFFORT = "low"
 PUBLIC_BASE_URL = os.environ.get("PUBLIC_BASE_URL", "https://claude-pdf-proxy-production.up.railway.app").rstrip("/")
 
+GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
+GEMINI_SEARCH_MODEL = os.environ.get("GEMINI_SEARCH_MODEL", "gemini-3.5-flash-lite").strip() or "gemini-3.5-flash-lite"
+
 MAX_IMAGES_PER_REQUEST = 100
 MAX_PAYLOAD_MB = 30.0
 
@@ -79,10 +82,8 @@ PPTX_CACHE_DIR = "/tmp/pptx_cache"
 PPTX_DECK_DIR = "/tmp/pptx_decks"
 EXCEL_DECK_DIR = "/tmp/excel_decks"
 DOCX_DECK_DIR = "/tmp/docx_decks"
-os.makedirs(PPTX_CACHE_DIR, exist_ok=True)
-os.makedirs(PPTX_DECK_DIR, exist_ok=True)
-os.makedirs(EXCEL_DECK_DIR, exist_ok=True)
-os.makedirs(DOCX_DECK_DIR, exist_ok=True)
+for _d in (PPTX_CACHE_DIR, PPTX_DECK_DIR, EXCEL_DECK_DIR, DOCX_DECK_DIR):
+    os.makedirs(_d, exist_ok=True)
 
 PPTX_MEM_CACHE = {}
 PPTX_MEDIA_CACHE = {}   # {source_file_id: {img_id: {"bytes": b, "ext": "png", ...}}}
@@ -151,13 +152,13 @@ def soffice_convert(input_bytes, input_ext, target_fmt, timeout_sec=60):
             return f.read()
 
 
-def render_pptx_to_images(pptx_bytes, max_slides=50, fmt="png", zoom=1.5, jpg_quality=85):
-    pdf_bytes = soffice_convert(pptx_bytes, ".pptx", "pdf", timeout_sec=60)
+def render_office_to_images(office_bytes, input_ext, max_pages=50, fmt="png", zoom=1.5, jpg_quality=85):
+    pdf_bytes = soffice_convert(office_bytes, input_ext, "pdf", timeout_sec=60)
     doc = fitz.open(stream=pdf_bytes, filetype="pdf")
     images = []
     try:
         for idx, page in enumerate(doc, start=1):
-            if idx > max_slides:
+            if idx > max_pages:
                 break
             pix = page.get_pixmap(matrix=fitz.Matrix(zoom, zoom), alpha=False)
             if fmt == "png":
@@ -680,7 +681,7 @@ def save_generated_deck_sync(spec):
 
     slide_count = 0
     try:
-        png_list = render_pptx_to_images(pptx_bytes, max_slides=80, fmt="png", zoom=1.4)
+        png_list = render_office_to_images(pptx_bytes, ".pptx", max_pages=80, fmt="png", zoom=1.4)
         slide_count = len(png_list)
         for idx, png_bytes in enumerate(png_list, start=1):
             with open(os.path.join(deck_dir, f"slide_{idx}.png"), "wb") as f:
@@ -792,6 +793,53 @@ async def save_translated_deck_async(spec):
     return await asyncio.to_thread(save_generated_deck_sync, full_spec)
 
 
+# ===== Google(Gemini) 실시간 검색 브릿지 =====
+async def fetch_google_search_context(query_text):
+    if not GEMINI_API_KEY:
+        return None, [], "⚠️ *(Google 검색 키 미설정으로 일반 AI 지식으로 답변합니다.)*"
+    if not str(query_text or "").strip():
+        return None, [], None
+
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_SEARCH_MODEL}:generateContent"
+    headers = {"Content-Type": "application/json", "x-goog-api-key": GEMINI_API_KEY}
+    body = {
+        "contents": [{
+            "parts": [{
+                "text": f"다음 질문에 대해 Google 웹 검색을 수행하고, 핵심 사실·최신 수치·날짜를 한국어로 간결하게 요약해 주세요:\n{query_text}"
+            }]
+        }],
+        "tools": [{"google_search": {}}],
+    }
+
+    try:
+        resp = await http_client.post(url, json=body, headers=headers, timeout=18.0)
+        if resp.status_code != 200:
+            err_txt = resp.text.lower()
+            print(f"[Gemini Search Error {resp.status_code}] {resp.text[:300]}", flush=True)
+            if resp.status_code in (402, 403, 429) or any(k in err_txt for k in ("quota", "billing", "exhausted", "limit", "credit")):
+                return None, [], "⚠️ *(Google 검색 예산/할당량 소진으로 검색 연결 불가 — 일반 AI 지식으로 답변합니다.)*"
+            return None, [], "⚠️ *(Google 검색 일시 오류로 연결 불가 — 일반 AI 지식으로 답변합니다.)*"
+
+        data = resp.json()
+        cand = (data.get("candidates") or [{}])[0]
+        parts = cand.get("content", {}).get("parts") or []
+        summary = "\n".join(p.get("text", "") for p in parts if isinstance(p, dict) and p.get("text")).strip()
+
+        sources = []
+        chunks = cand.get("groundingMetadata", {}).get("groundingChunks") or []
+        for ch in chunks:
+            web = ch.get("web") if isinstance(ch, dict) else None
+            if isinstance(web, dict) and web.get("uri"):
+                sources.append((web.get("title") or web["uri"], web["uri"]))
+
+        if not summary:
+            return None, [], None
+        return summary, sources, None
+    except Exception as e:
+        print(f"[Gemini Search Exception] {e}", flush=True)
+        return None, [], "⚠️ *(Google 검색 연결 시간 초과 — 일반 AI 지식으로 답변합니다.)*"
+
+
 # ===== 엑셀(.xlsx) 생성 엔진 =====
 def build_excel_bytes(spec):
     if not openpyxl:
@@ -880,6 +928,8 @@ def save_generated_excel_sync(spec):
     with open(path, "wb") as f:
         f.write(excel_bytes)
     meta = {"file_id": file_id, "filename": filename, "path": path, "sheets": len(spec.get("sheets") or [1])}
+    with open(os.path.join(EXCEL_DECK_DIR, f"{file_id}.json"), "w", encoding="utf-8") as f:
+        json.dump(meta, f, ensure_ascii=False)
     EXCEL_DECK_CACHE[file_id] = meta
     print(f"[Excel Created] id={file_id}, filename='{filename}'", flush=True)
     return meta
@@ -891,10 +941,10 @@ def build_docx_bytes(spec):
         raise RuntimeError("python-docx가 설치되지 않았습니다.")
     doc = Document()
     for s in doc.sections:
-        s.top_margin = DocxInches(1.0)
-        s.bottom_margin = DocxInches(1.0)
-        s.left_margin = DocxInches(1.0)
-        s.right_margin = DocxInches(1.0)
+        s.top_margin = DocxInches(0.9)
+        s.bottom_margin = DocxInches(0.9)
+        s.left_margin = DocxInches(0.9)
+        s.right_margin = DocxInches(0.9)
 
     navy = DocxRGBColor(31, 78, 121)
     title_text = spec.get("title") or "업무 보고서"
@@ -902,7 +952,7 @@ def build_docx_bytes(spec):
     tp.alignment = WD_ALIGN_PARAGRAPH.LEFT
     trun = tp.add_run(title_text)
     trun.font.name = "맑은 고딕"
-    trun.font.size = DocxPt(22)
+    trun.font.size = DocxPt(20)
     trun.font.bold = True
     trun.font.color.rgb = navy
 
@@ -911,10 +961,10 @@ def build_docx_bytes(spec):
         sp = doc.add_paragraph()
         srun = sp.add_run(subtitle)
         srun.font.name = "맑은 고딕"
-        srun.font.size = DocxPt(11)
+        srun.font.size = DocxPt(10.5)
         srun.font.color.rgb = DocxRGBColor(100, 116, 139)
 
-    doc.add_paragraph().paragraph_format.space_after = DocxPt(6)
+    doc.add_paragraph().paragraph_format.space_after = DocxPt(4)
 
     for sec in spec.get("sections") or []:
         h_text = sec.get("heading") or ""
@@ -924,36 +974,39 @@ def build_docx_bytes(spec):
             hp.paragraph_format.space_after = DocxPt(4)
             hrun = hp.add_run(h_text)
             hrun.font.name = "맑은 고딕"
-            hrun.font.size = DocxPt(14)
+            hrun.font.size = DocxPt(13)
             hrun.font.bold = True
             hrun.font.color.rgb = navy
 
         for p_text in sec.get("paragraphs") or []:
             p = doc.add_paragraph()
             p.paragraph_format.line_spacing = 1.25
-            p.paragraph_format.space_after = DocxPt(6)
+            p.paragraph_format.space_after = DocxPt(5)
             prun = p.add_run(str(p_text))
             prun.font.name = "맑은 고딕"
-            prun.font.size = DocxPt(10.5)
+            prun.font.size = DocxPt(10)
 
         tbl_data = sec.get("table")
         if tbl_data:
             hdrs = tbl_data.get("headers") or []
             rows = tbl_data.get("rows") or []
             all_rows = ([hdrs] if hdrs else []) + rows
-            if all_rows:
-                tbl = doc.add_table(rows=len(all_rows), cols=len(all_rows[0]))
+            col_cnt = len(all_rows[0]) if all_rows else 0
+            if all_rows and col_cnt > 0:
+                tbl = doc.add_table(rows=len(all_rows), cols=col_cnt)
                 tbl.alignment = WD_TABLE_ALIGNMENT.CENTER
+                tbl.style = "Table Grid"
                 for r_idx, r_vals in enumerate(all_rows):
                     is_hdr = (r_idx == 0 and bool(hdrs))
-                    for c_idx, val in enumerate(r_vals):
+                    for c_idx in range(col_cnt):
+                        val = r_vals[c_idx] if c_idx < len(r_vals) else ""
                         cell = tbl.cell(r_idx, c_idx)
                         cell.text = str(val if val is not None else "")
                         cp = cell.paragraphs[0]
                         if cp.runs:
                             crun = cp.runs[0]
                             crun.font.name = "맑은 고딕"
-                            crun.font.size = DocxPt(10 if not is_hdr else 10.5)
+                            crun.font.size = DocxPt(9.5 if not is_hdr else 10)
                             crun.font.bold = is_hdr
                         if is_hdr:
                             shading = parse_xml(r'<w:shd {} w:fill="1F4E79"/>'.format(nsdecls('w')))
@@ -983,17 +1036,17 @@ def save_generated_docx_sync(spec):
 
     page_count = 1
     try:
-        pdf_bytes = soffice_convert(docx_bytes, ".docx", "pdf", timeout_sec=60)
-        doc = fitz.open(stream=pdf_bytes, filetype="pdf")
-        page_count = len(doc)
-        pix = doc[0].get_pixmap(matrix=fitz.Matrix(1.4, 1.4), alpha=False)
-        with open(os.path.join(deck_dir, "page_1.png"), "wb") as f:
-            f.write(pix.tobytes("png"))
-        doc.close()
+        png_list = render_office_to_images(docx_bytes, ".docx", max_pages=30, fmt="png", zoom=1.4)
+        page_count = max(1, len(png_list))
+        for idx, png_bytes in enumerate(png_list, start=1):
+            with open(os.path.join(deck_dir, f"page_{idx}.png"), "wb") as f:
+                f.write(png_bytes)
     except Exception as e:
         print(f"[Warning] DOCX preview render failed: {e}", flush=True)
 
     meta = {"file_id": file_id, "filename": filename, "path": docx_path, "page_count": page_count}
+    with open(os.path.join(deck_dir, "meta.json"), "w", encoding="utf-8") as f:
+        json.dump(meta, f, ensure_ascii=False)
     DOCX_DECK_CACHE[file_id] = meta
     print(f"[DOCX Created] id={file_id}, filename='{filename}', pages={page_count}", flush=True)
     return meta
@@ -1011,6 +1064,42 @@ def load_deck_meta(deck_id):
             meta = json.load(f)
         PPTX_DECK_CACHE[clean_id] = meta
         return meta
+    return None
+
+
+def load_excel_meta(file_id):
+    clean_id = re.sub(r"[^0-9a-fA-F]", "", str(file_id or ""))
+    if not clean_id:
+        return None
+    if clean_id in EXCEL_DECK_CACHE:
+        return EXCEL_DECK_CACHE[clean_id]
+    meta_path = os.path.join(EXCEL_DECK_DIR, f"{clean_id}.json")
+    if os.path.isfile(meta_path):
+        with open(meta_path, "r", encoding="utf-8") as f:
+            meta = json.load(f)
+        EXCEL_DECK_CACHE[clean_id] = meta
+        return meta
+    path = os.path.join(EXCEL_DECK_DIR, f"{clean_id}.xlsx")
+    if os.path.isfile(path):
+        return {"file_id": clean_id, "filename": "data.xlsx", "path": path}
+    return None
+
+
+def load_docx_meta(file_id):
+    clean_id = re.sub(r"[^0-9a-fA-F]", "", str(file_id or ""))
+    if not clean_id:
+        return None
+    if clean_id in DOCX_DECK_CACHE:
+        return DOCX_DECK_CACHE[clean_id]
+    meta_path = os.path.join(DOCX_DECK_DIR, clean_id, "meta.json")
+    if os.path.isfile(meta_path):
+        with open(meta_path, "r", encoding="utf-8") as f:
+            meta = json.load(f)
+        DOCX_DECK_CACHE[clean_id] = meta
+        return meta
+    path = os.path.join(DOCX_DECK_DIR, clean_id, "output.docx")
+    if os.path.isfile(path):
+        return {"file_id": clean_id, "filename": "document.docx", "path": path, "page_count": 1}
     return None
 
 
@@ -1037,6 +1126,22 @@ async def download_pptx_by_id(deck_id: str):
             "Cache-Control": "no-store",
             "Access-Control-Allow-Origin": "*",
         },
+    )
+
+
+@app.get("/download-pptx-pdf/{deck_id}")
+async def download_pptx_as_pdf(deck_id: str):
+    meta = load_deck_meta(deck_id)
+    if not meta or not os.path.isfile(meta["pptx_path"]):
+        return HTMLResponse(status_code=404, content="<h3>⚠️ 파일이 만료되었거나 찾을 수 없습니다.</h3>")
+    with open(meta["pptx_path"], "rb") as f:
+        pptx_bytes = f.read()
+    pdf_bytes = await asyncio.to_thread(soffice_convert, pptx_bytes, ".pptx", "pdf", 60)
+    pdf_name = re.sub(r"\.pptx?$", "", meta["filename"], flags=re.IGNORECASE) + ".pdf"
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={"Content-Disposition": f"attachment; filename=\"slides.pdf\"; filename*=UTF-8''{quote(pdf_name)}"},
     )
 
 
@@ -1084,6 +1189,7 @@ async def preview_deck_page(deck_id: str):
   .badge {{ font-size:12px; background:#334155; color:#cbd5e1; padding:3px 10px; border-radius:999px; }}
   .btn {{ border:none; border-radius:8px; padding:9px 16px; font-size:14px; font-weight:600; cursor:pointer; text-decoration:none; display:inline-flex; align-items:center; gap:6px; }}
   .btn-dl {{ background:#2563eb; color:#fff; }}
+  .btn-pdf {{ background:#dc2626; color:#fff; }}
   .btn-sec {{ background:#334155; color:#f1f5f9; }}
   .stage {{ max-width:1180px; margin:24px auto; padding:0 20px; text-align:center; }}
   .slide-frame {{ background:#1e293b; border:1px solid #334155; border-radius:12px; padding:12px; box-shadow:0 20px 45px rgba(0,0,0,0.45); }}
@@ -1102,6 +1208,7 @@ async def preview_deck_page(deck_id: str):
     <div style="display:flex;gap:10px;">
       <button class="btn btn-sec" onclick="toggleGrid()">⊞ 전체 보기</button>
       <a class="btn btn-dl" href="{download_url}" download>⬇ PPTX 다운로드</a>
+      <a class="btn btn-pdf" href="/download-pptx-pdf/{meta['deck_id']}" download>📕 PDF 다운로드</a>
     </div>
   </div>
   <div class="stage">
@@ -1140,6 +1247,10 @@ async def preview_deck_page(deck_id: str):
       d.onclick = () => {{ idx = i; toggleGrid(); render(); }};
       gridView.appendChild(d);
     }});
+    document.addEventListener('keydown', (e) => {{
+      if (e.key === 'ArrowLeft') prevSlide();
+      if (e.key === 'ArrowRight') nextSlide();
+    }});
     render();
   </script>
 </body>
@@ -1149,37 +1260,85 @@ async def preview_deck_page(deck_id: str):
 
 @app.get("/download-excel/{file_id}")
 async def download_excel_by_id(file_id: str):
-    clean_id = re.sub(r"[^0-9a-fA-F]", "", str(file_id or ""))
-    meta = EXCEL_DECK_CACHE.get(clean_id)
-    path = meta["path"] if meta else os.path.join(EXCEL_DECK_DIR, f"{clean_id}.xlsx")
-    if not os.path.isfile(path):
+    meta = load_excel_meta(file_id)
+    if not meta or not os.path.isfile(meta["path"]):
         return HTMLResponse(status_code=404, content="<h3>파일이 만료되었습니다. 다시 생성을 요청해 주세요.</h3>")
-    filename = (meta or {}).get("filename", "data.xlsx")
+    filename = meta["filename"]
     safe_ascii = re.sub(r"[^A-Za-z0-9._-]", "_", filename) or "data.xlsx"
-    with open(path, "rb") as f:
+    with open(meta["path"], "rb") as f:
         data = f.read()
     return Response(
         content=data,
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        headers={"Content-Disposition": f"attachment; filename=\"{safe_ascii}\"; filename*=UTF-8''{quote(filename)}"},
+        headers={"Content-Disposition": f"attachment; filename=\"{safe_ascii}\"; filename*=UTF-8''{quote(filename)}", "Access-Control-Allow-Origin": "*"},
     )
+
+
+@app.get("/preview-excel/{file_id}")
+async def preview_excel_page(file_id: str):
+    meta = load_excel_meta(file_id)
+    if not meta or not os.path.isfile(meta["path"]) or not openpyxl:
+        return HTMLResponse(status_code=404, content="<h3>미리보기 파일을 찾을 수 없습니다.</h3>")
+    wb = openpyxl.load_workbook(meta["path"], data_only=False)
+    sheets_html = []
+    for sname in wb.sheetnames:
+        ws = wb[sname]
+        rows_html = []
+        for r_i, row in enumerate(ws.iter_rows(values_only=True)):
+            if r_i > 200:
+                rows_html.append("<tr><td colspan='20'>... (최대 200행 미리보기)</td></tr>")
+                break
+            tag = "th" if r_i == 0 else "td"
+            cells = "".join(f"<{tag}>{html_lib.escape(str(v if v is not None else ''))}</{tag}>" for v in row)
+            rows_html.append(f"<tr>{cells}</tr>")
+        sheets_html.append(f"<h3>📄 {html_lib.escape(sname)}</h3><table>{''.join(rows_html)}</table>")
+    wb.close()
+    fname_esc = html_lib.escape(meta["filename"])
+    return HTMLResponse(f"""<!DOCTYPE html><html lang="ko"><head><meta charset="utf-8">
+<title>{fname_esc} 미리보기</title>
+<style>
+  body {{ margin:0; font-family:'Malgun Gothic',sans-serif; background:#f8fafc; color:#0f172a; }}
+  .bar {{ background:#1e3a5f; color:#fff; padding:12px 22px; display:flex; justify-content:space-between; align-items:center; }}
+  .btn {{ background:#16a34a; color:#fff; padding:8px 16px; border-radius:8px; text-decoration:none; font-weight:700; font-size:13px; }}
+  .wrap {{ padding:20px; overflow:auto; }}
+  table {{ border-collapse:collapse; background:#fff; margin-bottom:24px; font-size:13px; width:100%; }}
+  th, td {{ border:1px solid #cbd5e1; padding:8px 12px; text-align:left; }}
+  th {{ background:#1F4E79; color:#fff; }}
+  tr:nth-child(even) td {{ background:#f8fafc; }}
+</style></head><body>
+<div class="bar"><b>📊 {fname_esc}</b><a class="btn" href="/download-excel/{meta['file_id']}">⬇ 엑셀(.xlsx) 다운로드</a></div>
+<div class="wrap">{''.join(sheets_html)}</div></body></html>""")
 
 
 @app.get("/download-docx/{file_id}")
 async def download_docx_by_id(file_id: str):
-    clean_id = re.sub(r"[^0-9a-fA-F]", "", str(file_id or ""))
-    meta = DOCX_DECK_CACHE.get(clean_id)
-    path = meta["path"] if meta else os.path.join(DOCX_DECK_DIR, clean_id, "output.docx")
-    if not os.path.isfile(path):
+    meta = load_docx_meta(file_id)
+    if not meta or not os.path.isfile(meta["path"]):
         return HTMLResponse(status_code=404, content="<h3>파일이 만료되었습니다. 다시 생성을 요청해 주세요.</h3>")
-    filename = (meta or {}).get("filename", "document.docx")
+    filename = meta["filename"]
     safe_ascii = re.sub(r"[^A-Za-z0-9._-]", "_", filename) or "document.docx"
-    with open(path, "rb") as f:
+    with open(meta["path"], "rb") as f:
         data = f.read()
     return Response(
         content=data,
         media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-        headers={"Content-Disposition": f"attachment; filename=\"{safe_ascii}\"; filename*=UTF-8''{quote(filename)}"},
+        headers={"Content-Disposition": f"attachment; filename=\"{safe_ascii}\"; filename*=UTF-8''{quote(filename)}", "Access-Control-Allow-Origin": "*"},
+    )
+
+
+@app.get("/download-docx-pdf/{file_id}")
+async def download_docx_as_pdf(file_id: str):
+    meta = load_docx_meta(file_id)
+    if not meta or not os.path.isfile(meta["path"]):
+        return HTMLResponse(status_code=404, content="<h3>파일이 만료되었습니다.</h3>")
+    with open(meta["path"], "rb") as f:
+        docx_bytes = f.read()
+    pdf_bytes = await asyncio.to_thread(soffice_convert, docx_bytes, ".docx", "pdf", 60)
+    pdf_name = re.sub(r"\.docx?$", "", meta["filename"], flags=re.IGNORECASE) + ".pdf"
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={"Content-Disposition": f"attachment; filename=\"document.pdf\"; filename*=UTF-8''{quote(pdf_name)}"},
     )
 
 
@@ -1190,7 +1349,27 @@ async def get_preview_docx_png(file_id: str, page_num: int):
     if not os.path.isfile(p):
         return Response(status_code=404, content=b"")
     with open(p, "rb") as f:
-        return Response(content=f.read(), media_type="image/png")
+        return Response(content=f.read(), media_type="image/png", headers={"Access-Control-Allow-Origin": "*", "Cross-Origin-Resource-Policy": "cross-origin"})
+
+
+@app.get("/preview-docx/{file_id}")
+async def preview_docx_page(file_id: str):
+    meta = load_docx_meta(file_id)
+    if not meta:
+        return HTMLResponse(status_code=404, content="<h3>미리보기 세션이 만료되었습니다.</h3>")
+    count = int(meta.get("page_count") or 1)
+    fname_esc = html_lib.escape(meta["filename"])
+    imgs = "".join(
+        f"<div style='margin:0 auto 20px;max-width:850px;background:#fff;padding:12px;border-radius:8px;box-shadow:0 4px 20px rgba(0,0,0,0.3);'>"
+        f"<img src='/preview-docx/{meta['file_id']}/page/{i}.png' style='width:100%;display:block;'>"
+        f"<div style='text-align:center;color:#64748b;font-size:12px;margin-top:6px;'>{i} / {count} 페이지</div></div>"
+        for i in range(1, count + 1)
+    )
+    return HTMLResponse(f"""<!DOCTYPE html><html lang="ko"><head><meta charset="utf-8"><title>{fname_esc} 미리보기</title>
+<style>body{{margin:0;font-family:'Malgun Gothic',sans-serif;background:#1e293b;}}.bar{{background:#0f172a;color:#fff;padding:12px 24px;display:flex;justify-content:space-between;align-items:center;position:sticky;top:0;}}.btn{{padding:8px 14px;border-radius:8px;text-decoration:none;color:#fff;font-weight:700;font-size:13px;}}</style>
+</head><body>
+<div class="bar"><b>📘 {fname_esc} (총 {count}p)</b><div style="display:flex;gap:8px;"><a class="btn" style="background:#2563eb;" href="/download-docx/{meta['file_id']}">⬇ 워드(.docx)</a><a class="btn" style="background:#dc2626;" href="/download-docx-pdf/{meta['file_id']}">📕 PDF</a></div></div>
+<div style="padding:24px;">{imgs}</div></body></html>""")
 
 
 @app.post("/generate-pptx")
@@ -1401,7 +1580,7 @@ def convert_ppt_or_pptx_base64_to_parts(b64_str, filename="presentation.pptx", i
         try:
             vis_limit = min(total_slides, 25)
             zoom = 1.25 if total_slides <= 12 else 0.95
-            slide_imgs = render_pptx_to_images(pptx_bytes, max_slides=vis_limit, fmt="jpeg", zoom=zoom, jpg_quality=80)
+            slide_imgs = render_office_to_images(pptx_bytes, ".pptx", max_pages=vis_limit, fmt="jpeg", zoom=zoom, jpg_quality=80)
             for s_i, img_bytes in enumerate(slide_imgs, start=1):
                 parts.append({"type": "text", "text": f"[슬라이드 {s_i} 시각 화면]"})
                 parts.append({
@@ -1441,7 +1620,8 @@ def format_deck_markdown(meta):
     return (
         f"\n\n---\n✅ **PPTX 생성이 완료되었습니다!** (`{fname}`, 총 {scount}슬라이드)\n\n"
         f"- 🖥️ **[슬라이드 전체 미리보기 열기]({PUBLIC_BASE_URL}/preview/{did})**\n"
-        f"- ⬇️ **[{fname} 바로 다운로드]({PUBLIC_BASE_URL}/download-pptx/{did})**\n\n"
+        f"- ⬇️ **[{fname} 바로 다운로드]({PUBLIC_BASE_URL}/download-pptx/{did})**\n"
+        f"- 📕 **[PDF로 다운로드]({PUBLIC_BASE_URL}/download-pptx-pdf/{did})**\n\n"
         + (f"![슬라이드 1 미리보기]({PUBLIC_BASE_URL}/preview/{did}/slide/1.png)\n\n" if scount >= 1 else "")
     )
 
@@ -1451,6 +1631,7 @@ def format_excel_markdown(meta):
     fname = meta["filename"]
     return (
         f"\n\n---\n✅ **엑셀(.xlsx) 생성이 완료되었습니다!** (`{fname}`)\n\n"
+        f"- 📊 **[엑셀 표 미리보기]({PUBLIC_BASE_URL}/preview-excel/{fid})**\n"
         f"- ⬇️ **[{fname} 바로 다운로드]({PUBLIC_BASE_URL}/download-excel/{fid})**\n\n"
     )
 
@@ -1461,7 +1642,9 @@ def format_docx_markdown(meta):
     pcount = meta.get("page_count", 1)
     return (
         f"\n\n---\n✅ **워드(.docx) 보고서 생성이 완료되었습니다!** (`{fname}`, 총 {pcount}p)\n\n"
-        f"- ⬇️ **[{fname} 바로 다운로드]({PUBLIC_BASE_URL}/download-docx/{fid})**\n\n"
+        f"- 🖥️ **[문서 전체 미리보기]({PUBLIC_BASE_URL}/preview-docx/{fid})**\n"
+        f"- ⬇️ **[{fname} 바로 다운로드]({PUBLIC_BASE_URL}/download-docx/{fid})**\n"
+        f"- 📕 **[PDF로 다운로드]({PUBLIC_BASE_URL}/download-docx-pdf/{fid})**\n\n"
         f"![문서 1p 미리보기]({PUBLIC_BASE_URL}/preview-docx/{fid}/page/1.png)\n\n"
     )
 
@@ -1614,6 +1797,21 @@ async def chat_completions(request: Request):
         if system_prompt:
             payload["system"] = system_prompt
 
+        last_user_text = ""
+        for m in reversed(anthropic_messages):
+            if m.get("role") == "user":
+                last_user_text = "\n".join(
+                    p.get("text", "") for p in m.get("content", [])
+                    if isinstance(p, dict) and p.get("type") == "text" and not str(p.get("text", "")).startswith("[")
+                ).strip()
+                break
+
+        req_tools = data.get("tools") or []
+        wants_web_search = bool(data.get("web_search")) or any(
+            isinstance(t, dict) and (t.get("name") == "web_search" or t.get("function", {}).get("name") == "web_search")
+            for t in req_tools
+        )
+
         image_count = sum(
             1 for m in anthropic_messages for p in m["content"]
             if isinstance(p, dict) and p.get("type") == "image"
@@ -1664,13 +1862,33 @@ async def chat_completions(request: Request):
                 yield "data: [DONE]\n\n"
                 return
 
+            search_sources = []
+            req_payload = payload
+            if wants_web_search and last_user_text:
+                yield make_chunk({"content": "🔍 *Google 실시간 검색 중...*\n"})
+                search_summary, search_sources, fallback_notice = await fetch_google_search_context(last_user_text)
+
+                if fallback_notice:
+                    yield make_chunk({"content": f"{fallback_notice}\n\n"})
+                elif search_summary:
+                    yield make_chunk({"content": "✅ *검색 완료. 내용을 분석해 답변합니다.*\n\n"})
+                    new_msgs = list(payload["messages"])
+                    if new_msgs and new_msgs[-1].get("role") == "user" and isinstance(new_msgs[-1].get("content"), list):
+                        last_msg = dict(new_msgs[-1])
+                        last_msg["content"] = list(last_msg["content"]) + [{
+                            "type": "text",
+                            "text": f"\n[참고용 Google 실시간 검색 결과 - 최신 정보가 필요한 부분에만 반영]\n{search_summary}",
+                        }]
+                        new_msgs[-1] = last_msg
+                        req_payload = {**payload, "messages": new_msgs}
+
             stop_reason = None
             pending_buf = ""
             spec_buf = ""
             active_spec_type = None
 
             try:
-                async with http_client.stream("POST", "https://api.anthropic.com/v1/messages", json=payload, headers=headers) as resp:
+                async with http_client.stream("POST", "https://api.anthropic.com/v1/messages", json=req_payload, headers=headers) as resp:
                     if resp.status_code != 200:
                         err_raw = (await resp.aread()).decode("utf-8", errors="replace")
                         yield make_chunk({"content": format_anthropic_http_error(resp.status_code, err_raw)})
@@ -1696,7 +1914,6 @@ async def chat_completions(request: Request):
                                 if active_spec_type is None:
                                     pending_buf += text_piece
                                     while True:
-                                        # 시작 태그 3종 검사
                                         found_tag = None
                                         found_pos = -1
                                         for stype, (otag, _) in TAG_MAP.items():
@@ -1737,7 +1954,6 @@ async def chat_completions(request: Request):
                                                 continue
                                             break
                                         else:
-                                            # 부분 매칭 방어
                                             hold = 0
                                             for _, (otag, _) in TAG_MAP.items():
                                                 for k in range(min(len(otag) - 1, len(pending_buf)), 0, -1):
@@ -1778,6 +1994,15 @@ async def chat_completions(request: Request):
                             except Exception as pe:
                                 yield make_chunk({"content": f"\n\n⚠️ **[생성 중단]** 응답이 끊겼습니다: {pe}"})
 
+                        if search_sources:
+                            seen_urls = set()
+                            src_lines = ["\n\n---\n🌐 **Google 웹 검색 참고 출처**"]
+                            for s_title, s_url in search_sources:
+                                if s_url not in seen_urls:
+                                    seen_urls.add(s_url)
+                                    src_lines.append(f"- [{s_title}]({s_url})")
+                            yield make_chunk({"content": "\n".join(src_lines)})
+
                         if stop_reason == "max_tokens":
                             yield make_chunk({"content": f"\n\n---\n⚠️ **[출력 한도 중단 안내]** 답변 길이가 최대치({req_max_tokens:,} 토큰)에 도달했습니다. **`이어서 작성해 줘`**라고 입력하세요."})
                         elif stop_reason == "model_context_window_exceeded":
@@ -1795,7 +2020,7 @@ async def chat_completions(request: Request):
 
         return StreamingResponse(
             real_stream_generator(),
-            headers={"Content-Type": "text/event-stream", "Cache-Control": "no-cache", "Connection": "keep-alive"},
+            headers={"Content-Type": "text/event-stream", "Cache-Control": "no-cache, no-transform", "Connection": "keep-alive", "X-Accel-Buffering": "no"},
             media_type="text/event-stream",
         )
 
