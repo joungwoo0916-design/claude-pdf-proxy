@@ -1802,16 +1802,19 @@ async def chat_completions(request: Request):
     created_time = int(time.time())
 
     if stream:
-        payload = {
+         payload = {
             "model": anthropic_model,
             "messages": anthropic_messages,
             "max_tokens": req_max_tokens,
             "stream": True,
-            "cache_control": {"type": "ephemeral"},
             "output_config": {"effort": CLAUDE_EFFORT},
         }
         if system_prompt:
-            payload["system"] = system_prompt
+            payload["system"] = [{
+                "type": "text",
+                "text": system_prompt,
+                "cache_control": {"type": "ephemeral"},
+            }]
 
         last_user_text = ""
         last_has_attachment = False
