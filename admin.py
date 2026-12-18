@@ -1,5 +1,4 @@
 import asyncio
-import calendar
 import hashlib
 import hmac
 import html as html_lib
@@ -41,7 +40,7 @@ COOKIE_NAME = "ric_admin_session"
 
 _mongo_client = None
 _admin_http = httpx.AsyncClient(timeout=httpx.Timeout(30.0))
-_anthropic_cache = {"ts": 0.0, "data": None}
+_anthropic_cache = {"ts": 0.0, "start": "", "data": None}
 
 
 def get_db():
@@ -342,11 +341,11 @@ def load_full_conversation_sync(conversation_id):
     }
 
 
-# ===== Anthropic Admin API 실측 수집 (usage_report + cost_report) =====
+# ===== Anthropic Admin API 실측 수집 및 기간 필터 =====
 async def fetch_anthropic_paginated(url, headers, base_params):
     all_buckets = []
     page_token = None
-    for _ in range(15):
+    for _ in range(20):
         params = list(base_params)
         if page_token:
             params.append(("page", page_token))
@@ -361,117 +360,134 @@ async def fetch_anthropic_paginated(url, headers, base_params):
     return all_buckets
 
 
-async def get_anthropic_metrics_cached(force_refresh=False):
+async def get_anthropic_metrics_cached(start_date="", end_date="", force_refresh=False):
     if not ANTHROPIC_ADMIN_KEY:
-        return {"enabled": False, "error": "ANTHROPIC_ADMIN_KEY 환경변수가 설정되지 않았습니다."}
-
-    now_ts = time.time()
-    if not force_refresh and _anthropic_cache["data"] is not None and (now_ts - _anthropic_cache["ts"]) < 300:
-        return _anthropic_cache["data"]
+        return {"enabled": False, "error": "ANTHROPIC_ADMIN_KEY 환경변수가 설정되지 않았습니다.", "daily": [], "monthly": [], "totals": {}}
 
     now_utc = datetime.now(timezone.utc)
-    # 최근 90일(약 3개월치 월별 비교 + 일별 상세) 수집
-    start_dt = (now_utc - timedelta(days=90)).replace(day=1, hour=0, minute=0, second=0, microsecond=0)
-    end_dt = (now_utc + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
-    start_iso = start_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
-    end_iso = end_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+    default_start = (now_utc - timedelta(days=90)).replace(day=1).strftime("%Y-%m-%d")
+    fetch_start = min(default_start, start_date) if start_date else default_start
 
-    headers = {"x-api-key": ANTHROPIC_ADMIN_KEY, "anthropic-version": "2023-06-01"}
+    now_ts = time.time()
+    cache_ok = (
+        not force_refresh
+        and _anthropic_cache["data"] is not None
+        and (now_ts - _anthropic_cache["ts"]) < 300
+        and _anthropic_cache["start"] <= fetch_start
+    )
 
-    try:
-        usage_buckets, cost_buckets = await asyncio.gather(
-            fetch_anthropic_paginated(
-                "https://api.anthropic.com/v1/organizations/usage_report/messages",
-                headers,
-                [("starting_at", start_iso), ("ending_at", end_iso), ("bucket_width", "1d"), ("limit", "31"), ("group_by[]", "model")],
-            ),
-            fetch_anthropic_paginated(
-                "https://api.anthropic.com/v1/organizations/cost_report",
-                headers,
-                [("starting_at", start_iso), ("ending_at", end_iso), ("bucket_width", "1d"), ("limit", "31")],
-            ),
-        )
+    if cache_ok:
+        raw_daily = _anthropic_cache["data"]
+        refreshed_at = _anthropic_cache["refreshed_at"]
+    else:
+        start_iso = f"{fetch_start}T00:00:00Z"
+        end_iso = (now_utc + timedelta(days=1)).strftime("%Y-%m-%dT00:00:00Z")
+        headers = {"x-api-key": ANTHROPIC_ADMIN_KEY, "anthropic-version": "2023-06-01"}
 
-        daily = {}
-        for b in usage_buckets:
-            day = str(b.get("starting_at") or "")[:10]
-            if not day:
-                continue
-            d = daily.setdefault(day, {
-                "date": day, "uncached_input": 0, "cache_creation": 0,
-                "cache_read": 0, "output": 0, "web_search": 0, "cost_usd": 0.0, "models": set(),
-            })
-            for r in (b.get("results") or []):
-                if r.get("model"):
-                    d["models"].add(r["model"])
-                d["uncached_input"] += int(r.get("uncached_input_tokens") or 0)
-                d["cache_read"] += int(r.get("cache_read_input_tokens") or 0)
-                cc = r.get("cache_creation") or {}
-                d["cache_creation"] += int(cc.get("ephemeral_5m_input_tokens") or 0) + int(cc.get("ephemeral_1h_input_tokens") or 0)
-                d["output"] += int(r.get("output_tokens") or 0)
-                stu = r.get("server_tool_use") or {}
-                d["web_search"] += int(stu.get("web_search_requests") or 0)
+        try:
+            usage_buckets, cost_buckets = await asyncio.gather(
+                fetch_anthropic_paginated(
+                    "https://api.anthropic.com/v1/organizations/usage_report/messages",
+                    headers,
+                    [("starting_at", start_iso), ("ending_at", end_iso), ("bucket_width", "1d"), ("limit", "31"), ("group_by[]", "model")],
+                ),
+                fetch_anthropic_paginated(
+                    "https://api.anthropic.com/v1/organizations/cost_report",
+                    headers,
+                    [("starting_at", start_iso), ("ending_at", end_iso), ("bucket_width", "1d"), ("limit", "31")],
+                ),
+            )
 
-        for b in cost_buckets:
-            day = str(b.get("starting_at") or "")[:10]
-            if not day:
-                continue
-            d = daily.setdefault(day, {
-                "date": day, "uncached_input": 0, "cache_creation": 0,
-                "cache_read": 0, "output": 0, "web_search": 0, "cost_usd": 0.0, "models": set(),
-            })
-            for r in (b.get("results") or []):
-                # Anthropic cost_report amount는 센트(cents) 단위 문자열 -> / 100.0 으로 USD 변환
-                d["cost_usd"] += float(r.get("amount") or 0.0) / 100.0
+            daily = {}
+            for b in usage_buckets:
+                day = str(b.get("starting_at") or "")[:10]
+                if not day:
+                    continue
+                d = daily.setdefault(day, {
+                    "date": day, "uncached_input": 0, "cache_creation": 0,
+                    "cache_read": 0, "output": 0, "web_search": 0, "cost_usd": 0.0, "models": set(),
+                })
+                for r in (b.get("results") or []):
+                    if r.get("model"):
+                        d["models"].add(r["model"])
+                    d["uncached_input"] += int(r.get("uncached_input_tokens") or 0)
+                    d["cache_read"] += int(r.get("cache_read_input_tokens") or 0)
+                    cc = r.get("cache_creation") or {}
+                    d["cache_creation"] += int(cc.get("ephemeral_5m_input_tokens") or 0) + int(cc.get("ephemeral_1h_input_tokens") or 0)
+                    d["output"] += int(r.get("output_tokens") or 0)
+                    stu = r.get("server_tool_use") or {}
+                    d["web_search"] += int(stu.get("web_search_requests") or 0)
 
-        daily_list = []
-        monthly = {}
-        for day in sorted(daily.keys(), reverse=True):
-            row = daily[day]
-            total_tok = row["uncached_input"] + row["cache_creation"] + row["cache_read"] + row["output"]
-            if total_tok == 0 and row["cost_usd"] == 0 and row["web_search"] == 0:
-                continue
-            daily_list.append({
-                "date": day,
-                "uncached_input": row["uncached_input"],
-                "cache_creation": row["cache_creation"],
-                "cache_read": row["cache_read"],
-                "output": row["output"],
-                "total_tokens": total_tok,
-                "web_search": row["web_search"],
-                "cost_usd": round(row["cost_usd"], 4),
-                "models": ", ".join(sorted(row["models"])),
-            })
-            mon = day[:7]
-            m = monthly.setdefault(mon, {
-                "month": mon, "uncached_input": 0, "cache_creation": 0,
-                "cache_read": 0, "output": 0, "total_tokens": 0, "web_search": 0, "cost_usd": 0.0,
-            })
-            m["uncached_input"] += row["uncached_input"]
-            m["cache_creation"] += row["cache_creation"]
-            m["cache_read"] += row["cache_read"]
-            m["output"] += row["output"]
-            m["total_tokens"] += total_tok
-            m["web_search"] += row["web_search"]
-            m["cost_usd"] += row["cost_usd"]
+            for b in cost_buckets:
+                day = str(b.get("starting_at") or "")[:10]
+                if not day:
+                    continue
+                d = daily.setdefault(day, {
+                    "date": day, "uncached_input": 0, "cache_creation": 0,
+                    "cache_read": 0, "output": 0, "web_search": 0, "cost_usd": 0.0, "models": set(),
+                })
+                for r in (b.get("results") or []):
+                    d["cost_usd"] += float(r.get("amount") or 0.0) / 100.0
 
-        monthly_list = sorted(monthly.values(), key=lambda x: x["month"], reverse=True)
-        for mr in monthly_list:
-            mr["cost_usd"] = round(mr["cost_usd"], 2)
+            raw_daily = []
+            for day in sorted(daily.keys(), reverse=True):
+                row = daily[day]
+                total_tok = row["uncached_input"] + row["cache_creation"] + row["cache_read"] + row["output"]
+                if total_tok == 0 and row["cost_usd"] == 0 and row["web_search"] == 0:
+                    continue
+                raw_daily.append({
+                    "date": day,
+                    "uncached_input": row["uncached_input"],
+                    "cache_creation": row["cache_creation"],
+                    "cache_read": row["cache_read"],
+                    "output": row["output"],
+                    "total_tokens": total_tok,
+                    "web_search": row["web_search"],
+                    "cost_usd": round(row["cost_usd"], 4),
+                    "models": ", ".join(sorted(row["models"])),
+                })
 
-        res = {
-            "enabled": True,
-            "error": None,
-            "refreshed_at": datetime.now(KST).strftime("%Y-%m-%d %H:%M:%S"),
-            "daily": daily_list,
-            "monthly": monthly_list,
-        }
-        _anthropic_cache["ts"] = now_ts
-        _anthropic_cache["data"] = res
-        return res
-    except Exception as e:
-        print(f"[Anthropic Admin API Error] {e}", flush=True)
-        return {"enabled": True, "error": str(e), "daily": [], "monthly": []}
+            refreshed_at = datetime.now(KST).strftime("%Y-%m-%d %H:%M:%S")
+            _anthropic_cache["ts"] = now_ts
+            _anthropic_cache["start"] = fetch_start
+            _anthropic_cache["data"] = raw_daily
+            _anthropic_cache["refreshed_at"] = refreshed_at
+        except Exception as e:
+            print(f"[Anthropic Admin API Error] {e}", flush=True)
+            return {"enabled": True, "error": str(e), "daily": [], "monthly": [], "totals": {}}
+
+    # 상단 기간 조회(start_date ~ end_date)에 맞춰 일별·월별·합계 재집계
+    filtered_daily = [
+        r for r in raw_daily
+        if (not start_date or r["date"] >= start_date) and (not end_date or r["date"] <= end_date)
+    ]
+
+    monthly = {}
+    totals = {"uncached_input": 0, "cache_creation": 0, "cache_read": 0, "output": 0, "total_tokens": 0, "web_search": 0, "cost_usd": 0.0}
+    for row in filtered_daily:
+        for k in ("uncached_input", "cache_creation", "cache_read", "output", "total_tokens", "web_search", "cost_usd"):
+            totals[k] += row[k]
+        mon = row["date"][:7]
+        m = monthly.setdefault(mon, {
+            "month": mon, "uncached_input": 0, "cache_creation": 0,
+            "cache_read": 0, "output": 0, "total_tokens": 0, "web_search": 0, "cost_usd": 0.0,
+        })
+        for k in ("uncached_input", "cache_creation", "cache_read", "output", "total_tokens", "web_search", "cost_usd"):
+            m[k] += row[k]
+
+    totals["cost_usd"] = round(totals["cost_usd"], 3)
+    monthly_list = sorted(monthly.values(), key=lambda x: x["month"], reverse=True)
+    for mr in monthly_list:
+        mr["cost_usd"] = round(mr["cost_usd"], 3)
+
+    return {
+        "enabled": True,
+        "error": None,
+        "refreshed_at": refreshed_at,
+        "daily": filtered_daily,
+        "monthly": monthly_list,
+        "totals": totals,
+    }
 
 
 def load_admin_snapshot(start_date="", end_date="", dept="", user_id="", model="", search=""):
@@ -480,15 +496,6 @@ def load_admin_snapshot(start_date="", end_date="", dept="", user_id="", model="
     dept_docs = {d["userId"]: d.get("department", "미지정") for d in db["ric_user_departments"].find({})}
     dept_list_doc = db["ric_admin_settings"].find_one({"_id": "departments"})
     departments = dept_list_doc.get("items", []) if dept_list_doc else ["영업팀", "구매/소싱팀", "QA/기술팀", "물류/VMI팀", "관리/임원"]
-
-    budget_doc = db["ric_admin_settings"].find_one({"_id": "budgets"}) or {}
-    budgets = {
-        "claude_usd": float(budget_doc.get("claude_usd", 150.0)),
-        "gemini_usd": float(budget_doc.get("gemini_usd", 30.0)),
-        "fx_rate": float(budget_doc.get("fx_rate", 1400.0)),
-        "credit_base_date": str(budget_doc.get("credit_base_date") or ""),
-        "credit_base_usd": float(budget_doc.get("credit_base_usd", 0.0)),
-    }
 
     users_map = {}
     for u in db["users"].find({}, {"name": 1, "username": 1, "email": 1, "role": 1, "createdAt": 1}):
@@ -500,22 +507,6 @@ def load_admin_snapshot(start_date="", end_date="", dept="", user_id="", model="
             "role": u.get("role", "USER"),
             "department": dept_docs.get(uid, "미지정"),
         }
-
-    now_kst = datetime.now(KST)
-    month_start_utc = now_kst.replace(day=1, hour=0, minute=0, second=0, microsecond=0).astimezone(timezone.utc)
-    curr_month_claude = {"in_tok": 0, "out_tok": 0, "est_usd": 0.0}
-    curr_month_gemini = {"in_tok": 0, "out_tok": 0, "est_usd": 0.0}
-    for mm in db["messages"].find({"createdAt": {"$gte": month_start_utc}}, {"isCreatedByUser": 1, "tokenCount": 1, "model": 1}):
-        tok = int(mm.get("tokenCount") or 0)
-        is_u = bool(mm.get("isCreatedByUser"))
-        mname = str(mm.get("model") or "").lower()
-        cost = estimate_msg_cost_usd(mname, tok, is_u)
-        bucket = curr_month_gemini if "gemini" in mname else curr_month_claude
-        if is_u:
-            bucket["in_tok"] += tok
-        else:
-            bucket["out_tok"] += tok
-        bucket["est_usd"] += cost
 
     msg_query = {}
     date_q = parse_date_range(start_date, end_date)
@@ -545,7 +536,7 @@ def load_admin_snapshot(start_date="", end_date="", dept="", user_id="", model="
 
     convo_groups = {}
     user_stats = {
-        uid: {**u, "questions": 0, "answers": 0, "files": 0, "tokens": 0, "errors": 0, "generated_files": 0, "last_active": ""}
+        uid: {**u, "questions": 0, "answers": 0, "files": 0, "tokens": 0, "est_cost_usd": 0.0, "errors": 0, "generated_files": 0, "last_active": ""}
         for uid, u in users_map.items()
     }
     daily_map = {}
@@ -558,7 +549,7 @@ def load_admin_snapshot(start_date="", end_date="", dept="", user_id="", model="
         uid = str(m.get("user") or "")
         u_info = users_map.get(uid, {"userId": uid, "name": uid[:8] or "알수없음", "email": "", "department": dept_docs.get(uid, "미지정")})
         if uid and uid not in user_stats:
-            user_stats[uid] = {**u_info, "questions": 0, "answers": 0, "files": 0, "tokens": 0, "errors": 0, "generated_files": 0, "last_active": ""}
+            user_stats[uid] = {**u_info, "questions": 0, "answers": 0, "files": 0, "tokens": 0, "est_cost_usd": 0.0, "errors": 0, "generated_files": 0, "last_active": ""}
 
         u_dept = u_info.get("department", "미지정")
         if dept and u_dept != dept:
@@ -615,6 +606,7 @@ def load_admin_snapshot(start_date="", end_date="", dept="", user_id="", model="
                 st["answers"] += 1
             st["files"] += len(files)
             st["tokens"] += tok
+            st["est_cost_usd"] += msg_cost
             if is_err:
                 st["errors"] += 1
             st["generated_files"] += gen_cnt
@@ -672,20 +664,26 @@ def load_admin_snapshot(start_date="", end_date="", dept="", user_id="", model="
 
     dept_stats_map = {}
     for st in user_stats.values():
+        st["est_cost_usd"] = round(st["est_cost_usd"], 3)
         dname = st["department"]
         if dept and dname != dept:
             continue
         ds = dept_stats_map.setdefault(
             dname,
-            {"department": dname, "members": 0, "questions": 0, "answers": 0, "files": 0, "tokens": 0, "errors": 0, "generated_files": 0},
+            {"department": dname, "members": 0, "questions": 0, "answers": 0, "files": 0, "tokens": 0, "est_cost_usd": 0.0, "errors": 0, "generated_files": 0},
         )
         ds["members"] += 1
         ds["questions"] += st["questions"]
         ds["answers"] += st["answers"]
         ds["files"] += st["files"]
         ds["tokens"] += st["tokens"]
+        ds["est_cost_usd"] += st["est_cost_usd"]
         ds["errors"] += st["errors"]
         ds["generated_files"] += st["generated_files"]
+
+    dept_stats = sorted(dept_stats_map.values(), key=lambda x: x["questions"], reverse=True)
+    for d in dept_stats:
+        d["est_cost_usd"] = round(d["est_cost_usd"], 3)
 
     active_users = [u for u in user_stats.values() if (not dept or u["department"] == dept)]
     active_users.sort(key=lambda x: x["questions"], reverse=True)
@@ -702,89 +700,22 @@ def load_admin_snapshot(start_date="", end_date="", dept="", user_id="", model="
         "total_files": len(file_logs),
         "total_errors": len(error_logs),
         "total_tokens": sum(u["tokens"] for u in active_users),
+        "total_est_usd": round(sum(u["est_cost_usd"] for u in active_users), 3),
         "total_generated": sum(u["generated_files"] for u in active_users),
-    }
-
-    budget_status = {
-        "month": now_kst.strftime("%Y-%m"),
-        "days_elapsed": now_kst.day,
-        "days_in_month": calendar.monthrange(now_kst.year, now_kst.month)[1],
-        "fx_rate": budgets["fx_rate"],
-        "credit_base_date": budgets["credit_base_date"],
-        "credit_base_usd": budgets["credit_base_usd"],
-        "claude": {
-            "budget_usd": budgets["claude_usd"],
-            "used_usd": round(curr_month_claude["est_usd"], 2),
-            "remain_usd": round(budgets["claude_usd"] - curr_month_claude["est_usd"], 2),
-            "in_tok": curr_month_claude["in_tok"],
-            "out_tok": curr_month_claude["out_tok"],
-        },
-        "gemini": {
-            "budget_usd": budgets["gemini_usd"],
-            "used_usd": round(curr_month_gemini["est_usd"], 2),
-            "remain_usd": round(budgets["gemini_usd"] - curr_month_gemini["est_usd"], 2),
-            "in_tok": curr_month_gemini["in_tok"],
-            "out_tok": curr_month_gemini["out_tok"],
-        },
     }
 
     return {
         "summary": summary,
-        "budget_status": budget_status,
         "daily_stats": daily_stats,
         "monthly_stats": monthly_stats,
         "departments": departments,
-        "dept_stats": sorted(dept_stats_map.values(), key=lambda x: x["questions"], reverse=True),
+        "dept_stats": dept_stats,
         "user_stats": active_users,
         "conversations": conversations[:300],
         "file_logs": sorted(file_logs, key=lambda x: x["time"], reverse=True)[:500],
         "error_logs": sorted(error_logs, key=lambda x: x["time"], reverse=True)[:300],
         "models": sorted(models_seen),
     }
-
-
-def enrich_with_anthropic(snap, anth):
-    bs = snap["budget_status"]
-    cur_utc_mon = datetime.now(timezone.utc).strftime("%Y-%m")
-    cur_kst_mon = bs["month"]
-
-    actual_mon_usd = 0.0
-    actual_mon_in = 0
-    actual_mon_out = 0
-    actual_mon_cache_read = 0
-    forecast_usd = 0.0
-    credit_used_since = 0.0
-    credit_remain_usd = None
-
-    if anth.get("enabled") and not anth.get("error"):
-        for mr in anth.get("monthly", []):
-            if mr["month"] in (cur_utc_mon, cur_kst_mon):
-                actual_mon_usd = mr["cost_usd"]
-                actual_mon_in = mr["uncached_input"] + mr["cache_creation"]
-                actual_mon_cache_read = mr["cache_read"]
-                actual_mon_out = mr["output"]
-                break
-
-        days_el = max(1, bs["days_elapsed"])
-        forecast_usd = round((actual_mon_usd / days_el) * bs["days_in_month"], 2)
-
-        bs["claude"]["actual_used_usd"] = round(actual_mon_usd, 2)
-        bs["claude"]["actual_remain_usd"] = round(bs["claude"]["budget_usd"] - actual_mon_usd, 2)
-        bs["claude"]["forecast_usd"] = forecast_usd
-        bs["claude"]["actual_in_tok"] = actual_mon_in
-        bs["claude"]["actual_cache_read_tok"] = actual_mon_cache_read
-        bs["claude"]["actual_out_tok"] = actual_mon_out
-
-        if bs["credit_base_date"] and bs["credit_base_usd"] > 0:
-            for dr in anth.get("daily", []):
-                if dr["date"] >= bs["credit_base_date"]:
-                    credit_used_since += dr["cost_usd"]
-            credit_remain_usd = round(bs["credit_base_usd"] - credit_used_since, 2)
-
-    bs["claude"]["credit_used_since"] = round(credit_used_since, 2)
-    bs["claude"]["credit_remain_usd"] = credit_remain_usd
-    snap["anthropic_actual"] = anth
-    return snap
 
 
 @router.post("/admin/api/login")
@@ -824,9 +755,10 @@ async def admin_get_data(
     try:
         snap, anth = await asyncio.gather(
             asyncio.to_thread(load_admin_snapshot, start_date, end_date, dept, user_id, model, search),
-            get_anthropic_metrics_cached(force_refresh=bool(refresh)),
+            get_anthropic_metrics_cached(start_date, end_date, force_refresh=bool(refresh)),
         )
-        return JSONResponse(enrich_with_anthropic(snap, anth))
+        snap["anthropic_actual"] = anth
+        return JSONResponse(snap)
     except Exception as e:
         return JSONResponse(status_code=500, content={"error": f"DB 조회 오류: {e}"})
 
@@ -872,34 +804,6 @@ async def admin_save_departments(request: Request):
 
     await asyncio.to_thread(_save)
     return JSONResponse({"ok": True, "departments": items})
-
-
-@router.post("/admin/api/budgets")
-async def admin_save_budgets(request: Request):
-    auth_err = require_auth(request)
-    if auth_err:
-        return auth_err
-    body = await request.json()
-    c_usd = max(0.0, float(body.get("claude_usd") or 150.0))
-    g_usd = max(0.0, float(body.get("gemini_usd") or 30.0))
-    fx = max(100.0, float(body.get("fx_rate") or 1400.0))
-    cb_date = str(body.get("credit_base_date") or "").strip()
-    cb_usd = max(0.0, float(body.get("credit_base_usd") or 0.0))
-
-    def _save():
-        db = get_db()
-        db["ric_admin_settings"].update_one(
-            {"_id": "budgets"},
-            {"$set": {
-                "claude_usd": c_usd, "gemini_usd": g_usd, "fx_rate": fx,
-                "credit_base_date": cb_date, "credit_base_usd": cb_usd,
-                "updatedAt": datetime.now(timezone.utc),
-            }},
-            upsert=True,
-        )
-
-    await asyncio.to_thread(_save)
-    return JSONResponse({"ok": True})
 
 
 @router.get("/admin/api/session/{conversation_id}/export")
@@ -989,10 +893,8 @@ async def admin_export_excel(
 
     snap, anth = await asyncio.gather(
         asyncio.to_thread(load_admin_snapshot, start_date, end_date, dept, user_id, model, search),
-        get_anthropic_metrics_cached(force_refresh=False),
+        get_anthropic_metrics_cached(start_date, end_date, force_refresh=False),
     )
-    snap = enrich_with_anthropic(snap, anth)
-    fx = snap["budget_status"]["fx_rate"]
 
     def _build_wb():
         wb = openpyxl.Workbook()
@@ -1011,29 +913,35 @@ async def admin_export_excel(
 
         ws1 = wb.active
         ws1.title = "부서_사용자_요약"
-        style_header(ws1, ["부서", "사용자명", "이메일", "질문 수", "답변 수", "첨부파일 수", "생성파일 수", "토큰 합계", "에러 건수", "최근 활동(KST)"],
-                     [16, 18, 28, 12, 12, 14, 14, 15, 12, 20])
+        style_header(ws1, ["부서", "사용자명", "이메일", "질문 수", "답변 수", "첨부파일 수", "생성파일 수", "DB 토큰 합계", "DB 추정(USD)", "에러 건수", "최근 활동(KST)"],
+                     [16, 18, 28, 12, 12, 14, 14, 15, 14, 12, 20])
         for u in snap["user_stats"]:
-            ws1.append([u["department"], u["name"], u["email"], u["questions"], u["answers"], u["files"], u["generated_files"], u["tokens"], u["errors"], u["last_active"]])
+            ws1.append([u["department"], u["name"], u["email"], u["questions"], u["answers"], u["files"], u["generated_files"], u["tokens"], u["est_cost_usd"], u["errors"], u["last_active"]])
 
         if anth.get("enabled") and not anth.get("error"):
             ws_ad = wb.create_sheet("Claude_실측_일별")
-            style_header(ws_ad, ["일자(UTC)", "일반 입력 토큰", "캐시 생성", "캐시 읽기(할인)", "출력 토큰", "총 토큰", "웹검색(회)", "실제 청구액(USD)", f"원화 환산(@{int(fx)})", "사용 모델"],
-                         [14, 15, 13, 16, 14, 15, 11, 16, 18, 24])
+            style_header(ws_ad, ["일자(UTC)", "일반 입력 토큰", "캐시 생성", "캐시 읽기(할인)", "출력 토큰", "총 토큰", "웹검색(회)", "실제 비용(USD)", "사용 모델"],
+                         [14, 15, 13, 16, 14, 15, 11, 16, 24])
             for r in anth.get("daily", []):
-                ws_ad.append([r["date"], r["uncached_input"], r["cache_creation"], r["cache_read"], r["output"], r["total_tokens"], r["web_search"], r["cost_usd"], round(r["cost_usd"] * fx), r["models"]])
+                ws_ad.append([r["date"], r["uncached_input"], r["cache_creation"], r["cache_read"], r["output"], r["total_tokens"], r["web_search"], r["cost_usd"], r["models"]])
 
             ws_am = wb.create_sheet("Claude_실측_월별")
-            style_header(ws_am, ["월(UTC)", "일반 입력 토큰", "캐시 생성", "캐시 읽기(할인)", "출력 토큰", "총 토큰", "웹검색(회)", "실제 청구액(USD)", f"원화 환산(@{int(fx)})"],
-                         [12, 15, 13, 16, 14, 15, 11, 16, 18])
+            style_header(ws_am, ["월(UTC)", "일반 입력 토큰", "캐시 생성", "캐시 읽기(할인)", "출력 토큰", "총 토큰", "웹검색(회)", "실제 비용(USD)"],
+                         [12, 15, 13, 16, 14, 15, 11, 16])
             for r in anth.get("monthly", []):
-                ws_am.append([r["month"], r["uncached_input"], r["cache_creation"], r["cache_read"], r["output"], r["total_tokens"], r["web_search"], r["cost_usd"], round(r["cost_usd"] * fx)])
+                ws_am.append([r["month"], r["uncached_input"], r["cache_creation"], r["cache_read"], r["output"], r["total_tokens"], r["web_search"], r["cost_usd"]])
 
-        ws_d = wb.create_sheet("DB_일별_통계")
+        ws_d = wb.create_sheet("DB_일별_토큰")
         style_header(ws_d, ["일자(KST)", "질문 수", "답변 수", "입력 토큰", "출력 토큰", "총 토큰", "Claude 토큰", "Gemini 토큰", "추정 비용(USD)"],
                      [14, 10, 10, 14, 14, 14, 14, 14, 16])
         for r in snap["daily_stats"]:
             ws_d.append([r["period"], r["questions"], r["answers"], r["in_tokens"], r["out_tokens"], r["total_tokens"], r["claude_tokens"], r["gemini_tokens"], r["est_cost_usd"]])
+
+        ws_m = wb.create_sheet("DB_월별_토큰")
+        style_header(ws_m, ["월(KST)", "질문 수", "답변 수", "입력 토큰", "출력 토큰", "총 토큰", "Claude 토큰", "Gemini 토큰", "추정 비용(USD)"],
+                     [12, 10, 10, 14, 14, 14, 14, 14, 16])
+        for r in snap["monthly_stats"]:
+            ws_m.append([r["period"], r["questions"], r["answers"], r["in_tokens"], r["out_tokens"], r["total_tokens"], r["claude_tokens"], r["gemini_tokens"], r["est_cost_usd"]])
 
         ws2 = wb.create_sheet("상세_질의응답_이력")
         style_header(ws2, ["시간(KST)", "부서", "사용자", "대화 제목", "구분", "모델", "내용(요약)", "첨부파일", "생성파일", "에러여부", "토큰"],
@@ -1104,24 +1012,21 @@ async def admin_page(request: Request):
   .tabs { display:flex; gap:8px; margin-bottom:16px; flex-wrap:wrap; }
   .tab { padding:10px 18px; border-radius:10px; background:#e2e8f0; border:none; font-weight:700; cursor:pointer; font-size:14px; color:#334155; }
   .tab.active { background:var(--navy); color:#fff; }
+  .subtabs { display:inline-flex; gap:6px; background:#e2e8f0; padding:4px; border-radius:10px; margin-bottom:14px; }
+  .subtab { padding:7px 14px; border-radius:8px; border:none; background:transparent; font-weight:700; font-size:13px; color:#475569; cursor:pointer; }
+  .subtab.active { background:#fff; color:var(--navy); box-shadow:0 1px 4px rgba(0,0,0,0.08); }
   .kpis { display:grid; grid-template-columns:repeat(auto-fit, minmax(175px, 1fr)); gap:12px; margin-bottom:18px; }
   .kpi { background:var(--card); border:1px solid var(--border); border-radius:12px; padding:16px; }
   .kpi .lbl { font-size:12px; color:var(--muted); font-weight:600; }
   .kpi .val { font-size:22px; font-weight:800; margin-top:6px; color:var(--navy); }
-  .budget-grid { display:grid; grid-template-columns:repeat(auto-fit, minmax(340px, 1fr)); gap:14px; margin-bottom:18px; }
-  .prog-bg { height:10px; background:#e2e8f0; border-radius:999px; overflow:hidden; margin:8px 0; }
-  .prog-fill { height:100%; background:#2563eb; }
   .card { background:var(--card); border:1px solid var(--border); border-radius:12px; padding:16px; margin-bottom:16px; overflow:auto; }
   .card h3 { margin:0 0 12px; font-size:15px; color:var(--navy); display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px; }
-  .two-col { display:grid; grid-template-columns:1fr 1fr; gap:16px; }
-  @media (max-width:960px) { .two-col { grid-template-columns:1fr; } }
   table { width:100%; border-collapse:collapse; font-size:13px; }
   th, td { padding:9px 11px; border-bottom:1px solid var(--border); text-align:left; }
   th { background:#f8fafc; color:#334155; font-weight:700; white-space:nowrap; }
   .badge { display:inline-block; padding:2px 8px; border-radius:999px; font-size:11px; font-weight:700; background:#e0f2fe; color:#0369a1; }
   .badge-err { background:#fee2e2; color:var(--red); }
   .badge-ppt { background:#fef3c7; color:#b45309; }
-  .badge-ok { background:#dcfce7; color:#15803d; }
   .qa-grid { display:grid; grid-template-columns:410px 1fr; gap:16px; height:74vh; }
   @media (max-width:960px) { .qa-grid { grid-template-columns:1fr; height:auto; } }
   .convo-list { background:var(--card); border:1px solid var(--border); border-radius:12px; overflow-y:auto; }
@@ -1175,7 +1080,7 @@ async function doLogin() {
 
 <div class="container">
   <div class="filter-bar">
-    <label style="font-size:12px;font-weight:700;">기간:</label>
+    <label style="font-size:12px;font-weight:700;">기간 조회:</label>
     <input type="date" id="fStart"> ~ <input type="date" id="fEnd">
     <button class="btn btn-light btn-sm" onclick="setQuickDays(0)">오늘</button>
     <button class="btn btn-light btn-sm" onclick="setQuickDays(7)">7일</button>
@@ -1189,55 +1094,73 @@ async function doLogin() {
   </div>
 
   <div class="tabs">
-    <button class="tab active" onclick="switchTab('tabOverview', this)">📊 실측 비용 · 토큰 요약</button>
+    <button class="tab active" onclick="switchTab('tabPeriod', this)">📊 일별 · 월별 실측/토큰</button>
+    <button class="tab" onclick="switchTab('tabUsage', this)">👥 부서 · 인원별 사용량</button>
     <button class="tab" onclick="switchTab('tabQA', this)">💬 부서·사용자별 질의응답</button>
     <button class="tab" onclick="switchTab('tabFiles', this)">📁 파일 업로드 · 에러 모니터링</button>
-    <button class="tab" onclick="switchTab('tabDepts', this)">🏢 부서 및 예산·충전금 관리</button>
+    <button class="tab" onclick="switchTab('tabDepts', this)">🏢 부서 관리 · 인원 배정</button>
   </div>
 
-  <div id="tabOverview" class="tab-pane">
+  <!-- 탭 1: 일별 · 월별 실측 비용 & 토큰 요약 (상단 기간 조회 연동 + 일별/월별 이원화) -->
+  <div id="tabPeriod" class="tab-pane">
     <div class="kpis" id="kpiBox"></div>
-    <div class="budget-grid" id="budgetBox"></div>
-
-    <div class="card" id="anthropicSection">
-      <h3>
-        <span>🏛️ Claude 플랫폼 본사 실측 사용량 및 실제 청구액 (Anthropic Admin API)</span>
-        <span id="anthMeta" style="font-size:12px;font-weight:500;color:#64748b;"></span>
-      </h3>
-      <div id="anthStatusBanner"></div>
-      <div class="two-col">
-        <div>
-          <h4 style="margin:6px 0 8px;font-size:13px;color:#334155;">📅 Claude 실측 일별 내역 (UTC 일 기준)</h4>
-          <table><thead><tr><th>일자</th><th>일반입력</th><th>캐시읽기(할인)</th><th>출력</th><th>웹검색</th><th>실제 청구($)</th><th>원화</th></tr></thead><tbody id="anthDailyBody"></tbody></table>
-        </div>
-        <div>
-          <h4 style="margin:6px 0 8px;font-size:13px;color:#334155;">📆 Claude 실측 월별 내역</h4>
-          <table><thead><tr><th>월</th><th>총 입력(일반+캐시)</th><th>출력</th><th>웹검색</th><th>실제 청구($)</th><th>원화</th></tr></thead><tbody id="anthMonthlyBody"></tbody></table>
-        </div>
-      </div>
+    <div class="subtabs">
+      <button class="subtab active" onclick="switchSubTab('subDaily', this)">📅 일별 사용량 및 실측 비용</button>
+      <button class="subtab" onclick="switchSubTab('subMonthly', this)">📆 월별 사용량 및 실측 비용</button>
     </div>
 
-    <div class="two-col">
+    <div id="subDaily" class="subtab-pane">
       <div class="card">
-        <h3>📅 사내 DB 기준 일별 사용량 (KST · 부서/필터 반영)</h3>
-        <table><thead><tr><th>일자</th><th>질문/답변</th><th>입력 토큰</th><th>출력 토큰</th><th>총 토큰</th><th>추정($)</th></tr></thead><tbody id="dailyStatsBody"></tbody></table>
+        <h3>
+          <span>🏛️ Claude 플랫폼 일별 실측 (Anthropic Admin API · 선택 기간 연동 · UTC)</span>
+          <span class="anthMetaText" style="font-size:12px;font-weight:500;color:#64748b;"></span>
+        </h3>
+        <div class="anthBannerBox"></div>
+        <table><thead><tr><th>일자</th><th>일반입력</th><th>캐시생성</th><th>캐시읽기(할인)</th><th>출력</th><th>총 토큰</th><th>웹검색(회)</th><th>실측 비용(USD)</th></tr></thead><tbody id="anthDailyBody"></tbody></table>
       </div>
       <div class="card">
-        <h3>📆 사내 DB 기준 월별 사용량 (KST · 모델 비교)</h3>
-        <table><thead><tr><th>월</th><th>질문/답변</th><th>Claude 토큰</th><th>Gemini 토큰</th><th>총 토큰</th><th>추정($)</th></tr></thead><tbody id="monthlyStatsBody"></tbody></table>
+        <h3>🗄️ 사내 DB 기준 일별 토큰 사용량 (KST · 선택 기간/부서/사용자/모델 필터 연동)</h3>
+        <table><thead><tr><th>일자</th><th>질문 / 답변</th><th>입력 토큰</th><th>출력 토큰</th><th>총 토큰</th><th>Claude 토큰</th><th>Gemini 토큰</th><th>DB 추정(USD)</th></tr></thead><tbody id="dailyStatsBody"></tbody></table>
       </div>
     </div>
 
-    <div class="card">
-      <h3>🏢 부서별 사용량 요약</h3>
-      <table><thead><tr><th>부서</th><th>인원</th><th>질문 수</th><th>답변 수</th><th>첨부파일</th><th>생성파일</th><th>토큰 합계</th><th>에러</th></tr></thead><tbody id="deptStatsBody"></tbody></table>
-    </div>
-    <div class="card">
-      <h3>👤 사용자별 사용량 및 부서 배정</h3>
-      <table><thead><tr><th>사용자</th><th>이메일</th><th>부서(즉시 변경)</th><th>질문 수</th><th>파일 수</th><th>생성파일</th><th>토큰</th><th>에러</th><th>최근 활동(KST)</th></tr></thead><tbody id="userStatsBody"></tbody></table>
+    <div id="subMonthly" class="subtab-pane" style="display:none;">
+      <div class="card">
+        <h3>
+          <span>🏛️ Claude 플랫폼 월별 실측 (Anthropic Admin API · 선택 기간 연동 · UTC)</span>
+          <span class="anthMetaText" style="font-size:12px;font-weight:500;color:#64748b;"></span>
+        </h3>
+        <div class="anthBannerBox"></div>
+        <table><thead><tr><th>월</th><th>일반입력</th><th>캐시생성</th><th>캐시읽기(할인)</th><th>출력</th><th>총 토큰</th><th>웹검색(회)</th><th>실측 비용(USD)</th></tr></thead><tbody id="anthMonthlyBody"></tbody></table>
+      </div>
+      <div class="card">
+        <h3>🗄️ 사내 DB 기준 월별 토큰 사용량 (KST · 선택 기간/부서/사용자/모델 필터 연동)</h3>
+        <table><thead><tr><th>월</th><th>질문 / 답변</th><th>입력 토큰</th><th>출력 토큰</th><th>총 토큰</th><th>Claude 토큰</th><th>Gemini 토큰</th><th>DB 추정(USD)</th></tr></thead><tbody id="monthlyStatsBody"></tbody></table>
+      </div>
     </div>
   </div>
 
+  <!-- 탭 2: 부서별 사용량 & 인원별 사용량 (이원화 분리) -->
+  <div id="tabUsage" class="tab-pane" style="display:none;">
+    <div class="subtabs">
+      <button class="subtab active" onclick="switchUsageSub('usageDept', this)">🏢 부서별 사용량</button>
+      <button class="subtab" onclick="switchUsageSub('usageUser', this)">👤 인원별 사용량</button>
+    </div>
+    <div id="usageDept" class="usage-pane">
+      <div class="card">
+        <h3>🏢 부서별 사용량 요약 (선택 기간/필터 기준)</h3>
+        <table><thead><tr><th>부서</th><th>인원</th><th>질문 수</th><th>답변 수</th><th>첨부파일</th><th>생성파일</th><th>총 토큰</th><th>DB 추정(USD)</th><th>에러</th></tr></thead><tbody id="deptStatsBody"></tbody></table>
+      </div>
+    </div>
+    <div id="usageUser" class="usage-pane" style="display:none;">
+      <div class="card">
+        <h3>👤 인원별 사용량 요약 (선택 기간/필터 기준)</h3>
+        <table><thead><tr><th>사용자</th><th>이메일</th><th>소속 부서</th><th>질문 수</th><th>답변 수</th><th>첨부파일</th><th>생성파일</th><th>총 토큰</th><th>DB 추정(USD)</th><th>에러</th><th>최근 활동(KST)</th></tr></thead><tbody id="userStatsBody"></tbody></table>
+      </div>
+    </div>
+  </div>
+
+  <!-- 탭 3: 부서·사용자별 질의응답 -->
   <div id="tabQA" class="tab-pane" style="display:none;">
     <div class="qa-grid">
       <div class="convo-list" id="convoList"></div>
@@ -1245,6 +1168,7 @@ async function doLogin() {
     </div>
   </div>
 
+  <!-- 탭 4: 파일 업로드 · 에러 모니터링 -->
   <div id="tabFiles" class="tab-pane" style="display:none;">
     <div class="card">
       <h3>⚠️ 에러 및 제한 초과 발생 이력</h3>
@@ -1256,6 +1180,7 @@ async function doLogin() {
     </div>
   </div>
 
+  <!-- 탭 5: 부서 목록 관리 & 인원별 부서 배정 (분리) -->
   <div id="tabDepts" class="tab-pane" style="display:none;">
     <div class="card">
       <h3>🏢 사내 부서 목록 관리</h3>
@@ -1266,18 +1191,8 @@ async function doLogin() {
       <div id="deptChips" style="display:flex;gap:8px;flex-wrap:wrap;"></div>
     </div>
     <div class="card">
-      <h3>💰 월 배정 예산 및 선불 충전 잔액 기준 설정</h3>
-      <div style="display:flex;gap:14px;align-items:center;flex-wrap:wrap;margin-bottom:12px;">
-        <label>Claude 월 예산($): <input type="number" id="bClaude" step="1" style="width:95px;"></label>
-        <label>Gemini 월 예산($): <input type="number" id="bGemini" step="1" style="width:95px;"></label>
-        <label>적용 환율(원/$): <input type="number" id="bFx" step="10" style="width:95px;"></label>
-      </div>
-      <div style="display:flex;gap:14px;align-items:center;flex-wrap:wrap;">
-        <label>Claude 충전/확인 기준일: <input type="date" id="bCreditDate"></label>
-        <label>기준일 시점 잔액/충전금($): <input type="number" id="bCreditUsd" step="0.01" style="width:110px;"></label>
-        <button class="btn btn-primary" onclick="saveBudgets()">설정 저장</button>
-      </div>
-      <p style="font-size:12px;color:#64748b;margin-top:10px;">※ Anthropic 콘솔에서 크레딧 충전 시 기준일과 총 잔액을 입력해 두면, 이후 Anthropic 실측 청구액(`cost_report`)을 자동 차감해 남은 크레딧을 계산합니다.</p>
+      <h3>👤 인원별 부서 배정 및 변경</h3>
+      <table><thead><tr><th>사용자</th><th>이메일</th><th>현재 소속 부서</th><th>부서 변경</th></tr></thead><tbody id="userAssignBody"></tbody></table>
     </div>
   </div>
 </div>
@@ -1319,6 +1234,18 @@ function switchTab(id, btn) {
   document.getElementById(id).style.display='block';
   btn.classList.add('active');
 }
+function switchSubTab(id, btn) {
+  document.querySelectorAll('.subtab-pane').forEach(el => el.style.display='none');
+  btn.parentElement.querySelectorAll('.subtab').forEach(el => el.classList.remove('active'));
+  document.getElementById(id).style.display='block';
+  btn.classList.add('active');
+}
+function switchUsageSub(id, btn) {
+  document.querySelectorAll('.usage-pane').forEach(el => el.style.display='none');
+  btn.parentElement.querySelectorAll('.subtab').forEach(el => el.classList.remove('active'));
+  document.getElementById(id).style.display='block';
+  btn.classList.add('active');
+}
 function buildQueryParams() {
   const p = new URLSearchParams();
   for (const [k, id] of [['start_date','fStart'],['end_date','fEnd'],['dept','fDept'],['user_id','fUser'],['model','fModel'],['search','fSearch']]) {
@@ -1347,8 +1274,9 @@ async function loadData(refresh=0) {
   DATA = await r.json();
   if (!r.ok) { alert(DATA.error || '조회 실패'); return; }
   populateFilters();
-  renderOverview();
+  renderPeriodOverview();
   renderAnthropicActual();
+  renderDeptAndUserUsage();
   renderConvoList();
   renderFilesAndErrors();
   renderDeptManager();
@@ -1369,137 +1297,113 @@ function populateFilters() {
   fModel.innerHTML = '<option value="">전체 모델</option>' +
     DATA.models.map(m => `<option value="${esc(m)}" ${m===curM?'selected':''}>${esc(m)}</option>`).join('');
 }
-function renderOverview() {
+function renderPeriodOverview() {
   const s = DATA.summary;
-  const bs = DATA.budget_status;
-  const fx = bs.fx_rate || 1400;
-  const cl = bs.claude;
-  const hasActual = cl.actual_used_usd !== undefined;
-
+  const anth = DATA.anthropic_actual || {};
+  const t = anth.totals || {};
   const items = [
-    ['총 대화방', s.total_conversations],
-    ['총 질문 / 답변', `${s.total_questions} / ${s.total_answers}`],
+    ['총 대화방 (선택기간)', s.total_conversations],
+    ['질문 / 답변', `${s.total_questions} / ${s.total_answers}`],
     ['첨부 / 생성파일', `${s.total_files} / ${s.total_generated}`],
+    ['DB 총 토큰 (추정$)', `${s.total_tokens.toLocaleString()} ($${s.total_est_usd})`],
     ['에러/제한', s.total_errors],
   ];
-  if (hasActual) {
-    items.push(['당월 Claude 실측액', `$${cl.actual_used_usd} (${Math.round(cl.actual_used_usd*fx).toLocaleString()}원)`]);
-    items.push(['당월 말 예상 청구액', `$${cl.forecast_usd} (${Math.round(cl.forecast_usd*fx).toLocaleString()}원)`]);
+  if (anth.enabled && !anth.error) {
+    items.push(['Claude 실측 토큰(기간)', (t.total_tokens || 0).toLocaleString()]);
+    items.push(['Claude 실측 비용(기간)', `$${(t.cost_usd || 0).toFixed(3)}`]);
   }
   document.getElementById('kpiBox').innerHTML = items.map(([l,v]) => `<div class="kpi"><div class="lbl">${l}</div><div class="val">${v}</div></div>`).join('');
 
-  const usedC = hasActual ? cl.actual_used_usd : cl.used_usd;
-  const remC = hasActual ? cl.actual_remain_usd : cl.remain_usd;
-  const pctC = cl.budget_usd > 0 ? Math.min(100, Math.round((usedC / cl.budget_usd) * 100)) : 0;
-  const pctG = bs.gemini.budget_usd > 0 ? Math.min(100, Math.round((bs.gemini.used_usd / bs.gemini.budget_usd) * 100)) : 0;
-
-  let creditLine = '';
-  if (cl.credit_remain_usd !== null && cl.credit_remain_usd !== undefined) {
-    creditLine = `<div style="margin-top:6px;padding:6px 8px;background:#f0fdf4;border-radius:6px;font-size:12px;">💳 충전금 기준(${esc(bs.credit_base_date)} $${bs.credit_base_usd}) 이후 <b>$${cl.credit_used_since}</b> 사용 → <b>남은 크레딧 추정 $${cl.credit_remain_usd}</b></div>`;
-  }
-
-  document.getElementById('budgetBox').innerHTML = `
-    <div class="kpi">
-      <div style="display:flex;justify-content:space-between;align-items:center;">
-        <b>Claude (${esc(bs.month)} ${hasActual ? '<span class="badge badge-ok">Anthropic 실측</span>' : 'DB 추정'})</b>
-        <span class="badge">${pctC}% 사용</span>
-      </div>
-      <div class="prog-bg"><div class="prog-fill" style="width:${pctC}%;background:${pctC>85?'#dc2626':'#2563eb'};"></div></div>
-      <div style="display:flex;justify-content:space-between;font-size:13px;">
-        <span>사용: <b>$${usedC}</b> / $${cl.budget_usd}</span>
-        <span style="color:${remC<0?'#dc2626':'#15803d'};">월 예산 잔여: <b>$${remC}</b></span>
-      </div>
-      ${hasActual ? `<div style="font-size:11px;color:#64748b;margin-top:4px;">실측 입력 ${cl.actual_in_tok.toLocaleString()} · 캐시읽기(95%할인) ${cl.actual_cache_read_tok.toLocaleString()} · 출력 ${cl.actual_out_tok.toLocaleString()}</div>` : ''}
-      ${creditLine}
-    </div>
-    <div class="kpi">
-      <div style="display:flex;justify-content:space-between;align-items:center;">
-        <b>Gemini Flash Lite (${esc(bs.month)} DB 추정)</b>
-        <span class="badge">${pctG}% 사용</span>
-      </div>
-      <div class="prog-bg"><div class="prog-fill" style="width:${pctG}%;background:${pctG>85?'#dc2626':'#15803d'};"></div></div>
-      <div style="display:flex;justify-content:space-between;font-size:13px;">
-        <span>추정 사용: <b>$${bs.gemini.used_usd}</b> / $${bs.gemini.budget_usd}</span>
-        <span style="color:${bs.gemini.remain_usd<0?'#dc2626':'#15803d'};">예상 잔여: <b>$${bs.gemini.remain_usd}</b></span>
-      </div>
-      <div style="font-size:11px;color:#64748b;margin-top:4px;">당월 입력 ${bs.gemini.in_tok.toLocaleString()} / 출력 ${bs.gemini.out_tok.toLocaleString()} tokens</div>
-    </div>
-  `;
-
   document.getElementById('dailyStatsBody').innerHTML = DATA.daily_stats.map(r => `
-    <tr><td><b>${esc(r.period)}</b></td><td>${r.questions} / ${r.answers}</td><td>${r.in_tokens.toLocaleString()}</td><td>${r.out_tokens.toLocaleString()}</td><td><b>${r.total_tokens.toLocaleString()}</b></td><td>$${r.est_cost_usd}</td></tr>
-  `).join('') || '<tr><td colspan="6">데이터가 없습니다.</td></tr>';
+    <tr>
+      <td><b>${esc(r.period)}</b></td><td>${r.questions} / ${r.answers}</td>
+      <td>${r.in_tokens.toLocaleString()}</td><td>${r.out_tokens.toLocaleString()}</td>
+      <td><b>${r.total_tokens.toLocaleString()}</b></td>
+      <td>${r.claude_tokens.toLocaleString()}</td><td>${r.gemini_tokens.toLocaleString()}</td>
+      <td>$${r.est_cost_usd}</td>
+    </tr>
+  `).join('') || '<tr><td colspan="8">선택 기간의 데이터가 없습니다.</td></tr>';
 
   document.getElementById('monthlyStatsBody').innerHTML = DATA.monthly_stats.map(r => `
-    <tr><td><b>${esc(r.period)}</b></td><td>${r.questions} / ${r.answers}</td><td>${r.claude_tokens.toLocaleString()}</td><td>${r.gemini_tokens.toLocaleString()}</td><td><b>${r.total_tokens.toLocaleString()}</b></td><td>$${r.est_cost_usd}</td></tr>
-  `).join('') || '<tr><td colspan="6">데이터가 없습니다.</td></tr>';
-
-  document.getElementById('deptStatsBody').innerHTML = DATA.dept_stats.map(d => `
-    <tr><td><span class="badge">${esc(d.department)}</span></td><td>${d.members}명</td><td>${d.questions}</td><td>${d.answers}</td><td>${d.files}</td><td>${d.generated_files}</td><td>${d.tokens.toLocaleString()}</td><td>${d.errors ? `<span class="badge badge-err">${d.errors}</span>` : 0}</td></tr>
-  `).join('') || '<tr><td colspan="8">데이터가 없습니다.</td></tr>';
-
-  const deptOpts = [...new Set([...DATA.departments, '미지정'])];
-  document.getElementById('userStatsBody').innerHTML = DATA.user_stats.map(u => `
     <tr>
-      <td><b>${esc(u.name)}</b></td>
-      <td>${esc(u.email)}</td>
-      <td>
-        <select onchange="changeUserDept('${esc(u.userId)}', this.value)">
-          ${deptOpts.map(d => `<option value="${esc(d)}" ${d===u.department?'selected':''}>${esc(d)}</option>`).join('')}
-        </select>
-      </td>
-      <td>${u.questions}</td><td>${u.files}</td><td>${u.generated_files}</td><td>${u.tokens.toLocaleString()}</td>
-      <td>${u.errors ? `<span class="badge badge-err">${u.errors}</span>` : 0}</td>
-      <td>${esc(u.last_active)}</td>
+      <td><b>${esc(r.period)}</b></td><td>${r.questions} / ${r.answers}</td>
+      <td>${r.in_tokens.toLocaleString()}</td><td>${r.out_tokens.toLocaleString()}</td>
+      <td><b>${r.total_tokens.toLocaleString()}</b></td>
+      <td>${r.claude_tokens.toLocaleString()}</td><td>${r.gemini_tokens.toLocaleString()}</td>
+      <td>$${r.est_cost_usd}</td>
     </tr>
-  `).join('');
+  `).join('') || '<tr><td colspan="8">선택 기간의 데이터가 없습니다.</td></tr>';
 }
 function renderAnthropicActual() {
   const anth = DATA.anthropic_actual || {};
-  const fx = DATA.budget_status.fx_rate || 1400;
-  const metaEl = document.getElementById('anthMeta');
-  const banner = document.getElementById('anthStatusBanner');
+  const metas = document.querySelectorAll('.anthMetaText');
+  const banners = document.querySelectorAll('.anthBannerBox');
 
   if (!anth.enabled) {
-    metaEl.textContent = '미연동';
-    banner.innerHTML = `<p style="color:#b45309;font-size:13px;">⚠️ Railway 환경변수에 <code>ANTHROPIC_ADMIN_KEY</code>를 추가하면 Anthropic 본사 실측 데이터가 여기에 표시됩니다.</p>`;
+    metas.forEach(el => el.textContent = '미연동');
+    banners.forEach(el => el.innerHTML = `<p style="color:#b45309;font-size:13px;">⚠️ Railway 환경변수에 <code>ANTHROPIC_ADMIN_KEY</code>를 추가하면 Anthropic 본사 실측 데이터가 표시됩니다.</p>`);
     document.getElementById('anthDailyBody').innerHTML = '';
     document.getElementById('anthMonthlyBody').innerHTML = '';
     return;
   }
   if (anth.error) {
-    metaEl.textContent = '연동 오류';
-    banner.innerHTML = `<p style="color:#dc2626;font-size:13px;">⚠️ Anthropic Admin API 오류: ${esc(anth.error)}</p>`;
+    metas.forEach(el => el.textContent = '연동 오류');
+    banners.forEach(el => el.innerHTML = `<p style="color:#dc2626;font-size:13px;">⚠️ Anthropic Admin API 오류: ${esc(anth.error)}</p>`);
     document.getElementById('anthDailyBody').innerHTML = '';
     document.getElementById('anthMonthlyBody').innerHTML = '';
     return;
   }
 
-  metaEl.textContent = `기준 갱신: ${anth.refreshed_at} (5분 캐시 · 적용환율 ${fx}원)`;
-  banner.innerHTML = '';
+  metas.forEach(el => el.textContent = `기준 갱신: ${anth.refreshed_at} (5분 캐시)`);
+  banners.forEach(el => el.innerHTML = '');
 
-  document.getElementById('anthDailyBody').innerHTML = (anth.daily || []).slice(0, 45).map(r => `
+  document.getElementById('anthDailyBody').innerHTML = (anth.daily || []).map(r => `
     <tr>
       <td><b>${esc(r.date)}</b></td>
-      <td>${(r.uncached_input + r.cache_creation).toLocaleString()}</td>
+      <td>${r.uncached_input.toLocaleString()}</td>
+      <td>${r.cache_creation.toLocaleString()}</td>
       <td>${r.cache_read.toLocaleString()}</td>
       <td>${r.output.toLocaleString()}</td>
+      <td><b>${r.total_tokens.toLocaleString()}</b></td>
       <td>${r.web_search}</td>
-      <td><b>$${r.cost_usd.toFixed(3)}</b></td>
-      <td>${Math.round(r.cost_usd * fx).toLocaleString()}원</td>
+      <td><b>$${r.cost_usd.toFixed(4)}</b></td>
     </tr>
-  `).join('') || '<tr><td colspan="7">실측 사용 내역이 없습니다.</td></tr>';
+  `).join('') || '<tr><td colspan="8">선택 기간의 실측 내역이 없습니다.</td></tr>';
 
   document.getElementById('anthMonthlyBody').innerHTML = (anth.monthly || []).map(r => `
     <tr>
       <td><b>${esc(r.month)}</b></td>
-      <td>${(r.uncached_input + r.cache_creation + r.cache_read).toLocaleString()}</td>
+      <td>${r.uncached_input.toLocaleString()}</td>
+      <td>${r.cache_creation.toLocaleString()}</td>
+      <td>${r.cache_read.toLocaleString()}</td>
       <td>${r.output.toLocaleString()}</td>
+      <td><b>${r.total_tokens.toLocaleString()}</b></td>
       <td>${r.web_search}</td>
-      <td><b>$${r.cost_usd.toFixed(2)}</b></td>
-      <td><b>${Math.round(r.cost_usd * fx).toLocaleString()}원</b></td>
+      <td><b>$${r.cost_usd.toFixed(3)}</b></td>
     </tr>
-  `).join('') || '<tr><td colspan="6">실측 월별 내역이 없습니다.</td></tr>';
+  `).join('') || '<tr><td colspan="8">선택 기간의 실측 월별 내역이 없습니다.</td></tr>';
+}
+function renderDeptAndUserUsage() {
+  document.getElementById('deptStatsBody').innerHTML = DATA.dept_stats.map(d => `
+    <tr>
+      <td><span class="badge">${esc(d.department)}</span></td>
+      <td>${d.members}명</td><td>${d.questions}</td><td>${d.answers}</td>
+      <td>${d.files}</td><td>${d.generated_files}</td>
+      <td><b>${d.tokens.toLocaleString()}</b></td><td>$${d.est_cost_usd}</td>
+      <td>${d.errors ? `<span class="badge badge-err">${d.errors}</span>` : 0}</td>
+    </tr>
+  `).join('') || '<tr><td colspan="9">데이터가 없습니다.</td></tr>';
+
+  document.getElementById('userStatsBody').innerHTML = DATA.user_stats.map(u => `
+    <tr>
+      <td><b>${esc(u.name)}</b></td><td>${esc(u.email)}</td>
+      <td><span class="badge">${esc(u.department)}</span></td>
+      <td>${u.questions}</td><td>${u.answers}</td><td>${u.files}</td><td>${u.generated_files}</td>
+      <td><b>${u.tokens.toLocaleString()}</b></td><td>$${u.est_cost_usd}</td>
+      <td>${u.errors ? `<span class="badge badge-err">${u.errors}</span>` : 0}</td>
+      <td>${esc(u.last_active)}</td>
+    </tr>
+  `).join('') || '<tr><td colspan="11">데이터가 없습니다.</td></tr>';
 }
 async function changeUserDept(userId, department) {
   const r = await fetch('/admin/api/user-department', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({userId, department})});
@@ -1630,12 +1534,20 @@ function renderDeptManager() {
   document.getElementById('deptChips').innerHTML = DATA.departments.map(d => `
     <span class="badge" style="font-size:13px;padding:6px 12px;">${esc(d)} <a href="#" onclick="removeDept('${esc(d)}');return false;" style="margin-left:6px;color:#dc2626;text-decoration:none;">✕</a></span>
   `).join('');
-  const bs = DATA.budget_status;
-  document.getElementById('bClaude').value = bs.claude.budget_usd;
-  document.getElementById('bGemini').value = bs.gemini.budget_usd;
-  document.getElementById('bFx').value = bs.fx_rate;
-  document.getElementById('bCreditDate').value = bs.credit_base_date || '';
-  document.getElementById('bCreditUsd').value = bs.credit_base_usd || '';
+
+  const deptOpts = [...new Set([...DATA.departments, '미지정'])];
+  document.getElementById('userAssignBody').innerHTML = DATA.user_stats.map(u => `
+    <tr>
+      <td><b>${esc(u.name)}</b></td>
+      <td>${esc(u.email)}</td>
+      <td><span class="badge">${esc(u.department)}</span></td>
+      <td>
+        <select onchange="changeUserDept('${esc(u.userId)}', this.value)">
+          ${deptOpts.map(d => `<option value="${esc(d)}" ${d===u.department?'selected':''}>${esc(d)}</option>`).join('')}
+        </select>
+      </td>
+    </tr>
+  `).join('') || '<tr><td colspan="4">등록된 사용자가 없습니다.</td></tr>';
 }
 async function addDepartment() {
   const v = document.getElementById('newDeptInput').value.trim();
@@ -1650,17 +1562,6 @@ async function removeDept(d) {
   const list = DATA.departments.filter(x => x !== d);
   await fetch('/admin/api/departments', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({departments:list})});
   loadData();
-}
-async function saveBudgets() {
-  const body = {
-    claude_usd: parseFloat(document.getElementById('bClaude').value || '150'),
-    gemini_usd: parseFloat(document.getElementById('bGemini').value || '30'),
-    fx_rate: parseFloat(document.getElementById('bFx').value || '1400'),
-    credit_base_date: document.getElementById('bCreditDate').value || '',
-    credit_base_usd: parseFloat(document.getElementById('bCreditUsd').value || '0'),
-  };
-  const r = await fetch('/admin/api/budgets', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(body)});
-  if (r.ok) { alert('예산 및 크레딧 기준 설정이 저장되었습니다.'); loadData(); }
 }
 
 setQuickDays(7);
