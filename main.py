@@ -170,6 +170,25 @@ def render_office_to_images(office_bytes, input_ext, max_pages=50, fmt="png", zo
     return images
 
 
+def shrink_image_for_llm(raw_img_bytes, orig_mtype, max_dim=1280):
+    try:
+        doc = fitz.open(stream=raw_img_bytes)
+        try:
+            page = doc[0]
+            rect = page.rect
+            w, h = rect.width, rect.height
+            if max(w, h) <= max_dim and len(raw_img_bytes) <= 800_000:
+                return orig_mtype, base64.b64encode(raw_img_bytes).decode("utf-8")
+            scale = min(1.0, max_dim / max(1.0, max(w, h)))
+            pix = page.get_pixmap(matrix=fitz.Matrix(scale, scale), alpha=False)
+            out_bytes = pix.tobytes("jpeg", jpg_quality=80)
+            return "image/jpeg", base64.b64encode(out_bytes).decode("utf-8")
+        finally:
+            doc.close()
+    except Exception:
+        return orig_mtype, base64.b64encode(raw_img_bytes).decode("utf-8")
+
+
 def save_pptx_cache(pptx_bytes):
     file_id = hashlib.sha256(pptx_bytes).hexdigest()[:16]
     PPTX_MEM_CACHE[file_id] = pptx_bytes
@@ -1459,15 +1478,17 @@ def convert_pdf_base64_to_parts(b64_str, filename="document.pdf"):
         try:
             for idx, page in enumerate(doc, start=1):
                 page_text = page.get_text("text").strip()
-                if num_pages > 3 and len(page_text) >= 120:
+                # 3p 이상 다중 PDF에서 텍스트가 충분하면 이미지 대신 텍스트로 추출해 토큰 대폭 절감
+                if num_pages > 2 and len(page_text) >= 120:
                     parts.append({"type": "text", "text": f"[{filename} - {idx}p]\n{page_text}"})
                     continue
+                # 1~2p CAD 도면은 선명한 PNG 유지, 3p 이상 스캔 페이지는 경량 JPEG로 토큰 절감
                 use_png = num_pages <= 2
-                zooms = (1.8, 1.4, 1.0) if use_png else (1.5, 1.2, 1.0)
+                zooms = (1.6, 1.3, 1.0) if use_png else (1.15, 0.95, 0.8)
                 for zoom in zooms:
                     pix = page.get_pixmap(matrix=fitz.Matrix(zoom, zoom), alpha=False)
-                    img_bytes = pix.tobytes("png") if use_png else pix.tobytes("jpeg", jpg_quality=85)
-                    if len(img_bytes) <= 4_500_000 or zoom == 1.0:
+                    img_bytes = pix.tobytes("png") if use_png else pix.tobytes("jpeg", jpg_quality=78)
+                    if len(img_bytes) <= 4_500_000 or zoom == zooms[-1]:
                         parts.append({
                             "type": "image",
                             "source": {
@@ -1593,10 +1614,11 @@ def convert_ppt_or_pptx_base64_to_parts(b64_str, filename="presentation.pptx", i
         full_text = header_note + "\n\n" + img_section + "\n\n" + ("\n\n".join(sections) if sections else "(텍스트 없음)")
         parts = [{"type": "text", "text": full_text}]
 
+        # 이미지 입력 토큰 절감: 시각 슬라이드 스냅샷은 최대 15장, 경량 배율(0.95 / 0.75) JPEG 75로 전송
         try:
-            vis_limit = min(total_slides, 25)
-            zoom = 1.25 if total_slides <= 12 else 0.95
-            slide_imgs = render_office_to_images(pptx_bytes, ".pptx", max_pages=vis_limit, fmt="jpeg", zoom=zoom, jpg_quality=80)
+            vis_limit = min(total_slides, 15)
+            zoom = 0.95 if total_slides <= 6 else 0.75
+            slide_imgs = render_office_to_images(pptx_bytes, ".pptx", max_pages=vis_limit, fmt="jpeg", zoom=zoom, jpg_quality=75)
             for s_i, img_bytes in enumerate(slide_imgs, start=1):
                 parts.append({"type": "text", "text": f"[슬라이드 {s_i} 시각 화면]"})
                 parts.append({
@@ -1787,13 +1809,16 @@ async def chat_completions(request: Request):
                 elif "gif" in header or b64_data.startswith("R0lGOD"):
                     mtype = "image/gif"
 
+                llm_mtype, llm_b64 = mtype, b64_data
                 try:
                     raw_img = base64.b64decode(b64_data)
+                    # 원본 사진은 PPT 삽입용 캐시에 그대로 보존, AI 전송용만 최대 1280px로 경량화
                     up_id = save_upload_image_cache(raw_img)
                     anthropic_content.append({"type": "text", "text": f"[첨부 이미지 ID: {up_id}]"})
+                    llm_mtype, llm_b64 = await asyncio.to_thread(shrink_image_for_llm, raw_img, mtype, 1280)
                 except Exception:
                     pass
-                anthropic_content.append({"type": "image", "source": {"type": "base64", "media_type": mtype, "data": b64_data}})
+                anthropic_content.append({"type": "image", "source": {"type": "base64", "media_type": llm_mtype, "data": llm_b64}})
 
         if anthropic_content:
             anthropic_messages.append({"role": "user" if role == "user" else "assistant", "content": anthropic_content})
@@ -1801,7 +1826,8 @@ async def chat_completions(request: Request):
     headers = {"x-api-key": ANTHROPIC_API_KEY, "anthropic-version": "2023-06-01", "content-type": "application/json"}
     created_time = int(time.time())
 
-   if stream:
+    if stream:
+        # 최상위 cache_control 제거 → 공통 system 지침에만 캐싱 적용 (단발 질문·첨부파일 +25% 할증 제거)
         payload = {
             "model": anthropic_model,
             "messages": anthropic_messages,
